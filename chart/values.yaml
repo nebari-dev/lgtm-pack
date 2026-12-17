@@ -167,11 +167,13 @@ grafana:
             # Grafana reports a blocked login as a wrong password, so password
             # guessing could hide that "admin" still works. Failures are counted
             # per name typed, so try the account's email too.
+            disabled=
             for name in "$user" "${GF_SECURITY_ADMIN_EMAIL:-admin@localhost}"; do
               reply="$(printf '%s' "$change" | request -u "$name:admin" -X PUT -d @- "$url/api/user/password")"
               case "$reply" in
                 *'"User password changed"'*) log "replaced the default password"; exit 0 ;;
                 *password-auth.failed*) continue ;;
+                *identity.disabled*) disabled=1; continue ;;
               esac
 
               # Basic auth may be off while the login form still accepts "admin".
@@ -179,6 +181,7 @@ grafana:
               case "$login" in
                 *'"Logged in"'*) ;;
                 *password-auth.failed*) continue ;;
+                *identity.disabled*) disabled=1; continue ;;
                 *auth.client.notConfigured*) log "password sign-in is off, nothing to do"; exit 0 ;;
                 *) log "could not check the default password: $reply $login"; exit 1 ;;
               esac
@@ -188,6 +191,12 @@ grafana:
                 *) log "could not replace the default password: $reply"; exit 1 ;;
               esac
             done
+            # A disabled account cannot sign in, but still holds "admin". Do not
+            # record this check, so the next start replaces it if re-enabled.
+            if [ -n "$disabled" ]; then
+              log "the admin account is disabled and still has the default password"
+              exit 0
+            fi
             touch "$checked" || log "could not write $checked"
             log "default password not in use"
 
