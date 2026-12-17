@@ -32,7 +32,7 @@ spec:
   source:
     chart: nebari-lgtm-pack
     repoURL: https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
-    targetRevision: 0.2.0
+    targetRevision: 0.3.0
     helm:
       releaseName: lgtm-pack
       values: |
@@ -43,6 +43,14 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: monitoring
+
+  # The chart generates Grafana's admin password, and Argo CD renders a new one
+  # each time. Keep the one already in the cluster.
+  ignoreDifferences:
+    - kind: Secret
+      name: lgtm-pack-grafana-admin
+      jsonPointers:
+        - /data/admin-password
 
   syncPolicy:
     managedNamespaceMetadata:
@@ -55,6 +63,8 @@ spec:
     syncOptions:
       - CreateNamespace=true
       - ServerSideApply=true
+      # Makes syncs honor ignoreDifferences above, not just the diff view.
+      - RespectIgnoreDifferences=true
     retry:
       limit: 5
       backoff: { duration: 5s, factor: 2, maxDuration: 3m }
@@ -93,6 +103,13 @@ kubectl label namespace <ns> nebari.dev/managed=true
 **`ServerSideApply=true`** matters because the Grafana subchart renders large dashboard
 ConfigMaps. Client-side apply stores the full resource in the
 `last-applied-configuration` annotation and can exceed the 256KB annotation limit.
+
+**`ignoreDifferences` and `RespectIgnoreDifferences=true`** keep the generated Grafana
+password stable. Argo CD renders the chart without cluster access, so each render contains
+a new random password. Without these settings a sync can replace the Secret. The password
+stays random, but a running Grafana keeps the old one until its pod restarts, and Grafana
+with persistent storage keeps it for good. If you set `grafana.admin.existingSecret`, you
+do not need them. Change the Secret name if your release is not called `lgtm-pack`.
 
 **`prune: true` and `selfHeal: true`** mean Argo CD removes resources you delete from the
 chart and reverts manual `kubectl edit`s. Expect drift to be undone.
@@ -144,3 +161,15 @@ values edit.
 
 Note that switching modes does not migrate metrics data between the PVC and the object
 store. See [Mimir deployment modes](/mimir-modes/).
+
+### Upgrading from 0.2.2 or earlier
+
+Those versions gave Grafana the password `admin`. The upgrade replaces it with a generated
+one, including in a persistent Grafana database. A password you already changed in the UI is
+left alone. Kubernetes 1.29 or newer is required.
+
+- Add `ignoreDifferences` and `RespectIgnoreDifferences=true` from the manifest above.
+- Remove `grafana.adminPassword: admin` if you set it. The chart refuses to render with it.
+- If Grafana was reachable by people you do not trust and uses persistent storage, check it
+  for users, service accounts and API keys you do not recognize. Changing the password does
+  not remove them.

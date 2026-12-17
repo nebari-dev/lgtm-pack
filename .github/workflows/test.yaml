@@ -161,11 +161,18 @@ jobs:
           kubectl port-forward svc/lgtm-pack-grafana 3000:80 &
           PF_PID=$!
           sleep 5
+          PASSWORD="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d)"
+          echo "=== The published default login must be rejected ==="
+          CODE="$(curl -sS -o /dev/null -w '%{http_code}' -u admin:admin http://localhost:3000/api/user)"
+          if [ "$CODE" != "401" ]; then
+            echo "FAIL: admin/admin returned ${CODE}, expected 401"
+            exit 1
+          fi
           echo "=== Checking datasources ==="
-          curl -sS -u admin:admin http://localhost:3000/api/datasources
+          curl -sS -u "admin:${PASSWORD}" http://localhost:3000/api/datasources
           echo ""
           # Verify Loki datasource exists
-          curl -sS -u admin:admin http://localhost:3000/api/datasources | grep -q '"name":"Loki"'
+          curl -sS -u "admin:${PASSWORD}" http://localhost:3000/api/datasources | grep -q '"name":"Loki"'
           RESULT=$?
           kill $PF_PID 2>/dev/null || true
           exit $RESULT

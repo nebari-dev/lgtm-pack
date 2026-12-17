@@ -19,10 +19,7 @@ k8s_yaml(helm(
     'chart',
     name='lgtm-pack',
     namespace='default',
-    set=[
-        # Disable NebariApp CRD for local dev (not running on Nebari)
-        'nebariapp.enabled=false',
-    ],
+    values=['dev/values.yaml'],
 ))
 
 # Configure Grafana resource for port forwarding

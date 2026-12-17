@@ -24,16 +24,20 @@ the target detects an already-running Tilt rather than starting a second one.
 | URL | What |
 |---|---|
 | `http://localhost:10350` | Tilt UI — per-resource logs and status |
-| `http://localhost:3000` | Grafana (`admin` / `admin`) |
+| `http://localhost:3000` | Grafana (`admin` / `local-dev-only`) |
 
 ## What the dev stack changes
 
-The Tiltfile installs the same chart with one override:
+The Tiltfile installs the same chart with the overrides in `dev/values.yaml`:
 
 ```python
 k8s_yaml(helm('chart', name='lgtm-pack', namespace='default',
-              set=['nebariapp.enabled=false']))
+              values=['dev/values.yaml']))
 ```
+
+Development-only settings belong in that file, not in `chart/values.yaml`, which holds the
+defaults every install gets. It sets a fixed Grafana password, because Tilt re-renders the
+chart on every save and would otherwise generate a new one each time.
 
 `nebariapp.enabled=false` because there is no nebari-operator on a bare k3d cluster, so
 there is nothing to reconcile a `NebariApp`. Everything else — Grafana, Loki, Tempo,
@@ -94,11 +98,11 @@ telemetrygen traces --otlp-insecure --otlp-endpoint localhost:4317 --traces 5
 
 It fits on a laptop — the chart's `mimir-distributed` defaults are single replicas with
 replication factor 1 — but it is a lot more pods and PVCs than monolithic mode. Add the
-flag to the Tiltfile's `set` list, or install by hand:
+setting to `dev/values.yaml`, or install by hand:
 
 ```bash
 helm install lgtm-pack chart -n default \
-  --set nebariapp.enabled=false \
+  --values dev/values.yaml \
   --set mimir-distributed.enabled=true
 ```
 

@@ -5,7 +5,7 @@ description: Install the Nebari LGTM Pack on a Kubernetes cluster and reach Graf
 
 ## Prerequisites
 
-- A Kubernetes cluster. For a laptop, [k3d](https://k3d.io) is enough — see
+- A Kubernetes cluster, 1.29 or newer. For a laptop, [k3d](https://k3d.io) is enough — see
   [Local development](/local-development/).
 - [Helm](https://helm.sh) 3+.
 - A default StorageClass. Loki, Tempo, and Mimir each claim a PVC. Grafana's own
@@ -73,13 +73,16 @@ Without Nebari routing, port-forward:
 kubectl -n monitoring port-forward svc/lgtm-pack-grafana 3000:80
 ```
 
-Open `http://localhost:3000` and sign in with `admin` / `admin`.
+Open `http://localhost:3000` and sign in as `admin` with the generated password:
 
-:::caution[Change the default credentials]
-`grafana.adminUser` and `grafana.adminPassword` default to `admin`/`admin` for local
-development. Override both for any shared cluster, or turn on Keycloak OAuth so Grafana
-logins go through the realm — see [Nebari integration](/nebari-integration/).
-:::
+```bash
+kubectl -n monitoring get secret lgtm-pack-grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+To choose the password yourself, see
+[Grafana admin password](/configuration/#grafana-admin-password). To sign in through
+Keycloak instead, see [Nebari integration](/nebari-integration/).
 
 ## Verify
 

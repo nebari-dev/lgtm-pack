@@ -21,7 +21,7 @@ spec:
     chart: nebari-lgtm-pack
     # Published via the central Nebari Helm repository (nebari-dev/helm-repository).
     repoURL: https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
-    targetRevision: 0.2.0
+    targetRevision: 0.3.0
     helm:
       releaseName: lgtm-pack
       values: |
@@ -32,6 +32,14 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: monitoring
+
+  # The chart generates Grafana's admin password, and Argo CD renders a new one
+  # each time. Keep the one already in the cluster.
+  ignoreDifferences:
+    - kind: Secret
+      name: lgtm-pack-grafana-admin
+      jsonPointers:
+        - /data/admin-password
 
   syncPolicy:
     managedNamespaceMetadata:
@@ -44,6 +52,8 @@ spec:
     syncOptions:
       - CreateNamespace=true
       - ServerSideApply=true
+      # Makes syncs honor ignoreDifferences above, not just the diff view.
+      - RespectIgnoreDifferences=true
     retry:
       limit: 5
       backoff:
@@ -78,7 +88,7 @@ spec:
     chart: nebari-lgtm-pack
     # Published via the central Nebari Helm repository (nebari-dev/helm-repository).
     repoURL: https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
-    targetRevision: 0.2.0
+    targetRevision: 0.3.0
     helm:
       releaseName: lgtm-pack
       values: |
@@ -92,6 +102,14 @@ spec:
     server: https://kubernetes.default.svc
     namespace: monitoring
 
+  # The chart generates Grafana's admin password, and Argo CD renders a new one
+  # each time. Keep the one already in the cluster.
+  ignoreDifferences:
+    - kind: Secret
+      name: lgtm-pack-grafana-admin
+      jsonPointers:
+        - /data/admin-password
+
   syncPolicy:
     managedNamespaceMetadata:
       labels:
@@ -103,6 +121,8 @@ spec:
     syncOptions:
       - CreateNamespace=true
       - ServerSideApply=true
+      # Makes syncs honor ignoreDifferences above, not just the diff view.
+      - RespectIgnoreDifferences=true
     retry:
       limit: 5
       backoff:

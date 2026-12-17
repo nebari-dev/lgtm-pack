@@ -54,7 +54,14 @@ helm repo update nebari
 helm install lgtm-pack nebari/nebari-lgtm-pack --namespace default --set nebariapp.enabled=false
 ```
 
-Grafana will be available at port 80 of the `lgtm-pack-grafana` service (default credentials: `admin`/`admin`).
+Grafana will be available at port 80 of the `lgtm-pack-grafana` service. Sign in as `admin` with the password generated for this install:
+
+```bash
+kubectl -n default get secret lgtm-pack-grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+To choose the password yourself, see [Configuration](docs/src/content/docs/configuration.md#grafana-admin-password).
 
 ### Deploy as an ArgoCD Application
 
@@ -64,7 +71,7 @@ On a GitOps-managed Nebari cluster, deploy the pack by applying an ArgoCD `Appli
 kubectl apply -f my-lgtm-application.yaml
 ```
 
-Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values before applying. The example pins `targetRevision` to a published chart version and opts the `monitoring` namespace into Nebari management (`nebari.dev/managed: "true"`) so the nebari-operator reconciles the bundled `NebariApp`.
+Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values before applying. The example pins `targetRevision` to a published chart version and opts the `monitoring` namespace into Nebari management (`nebari.dev/managed: "true"`) so the nebari-operator reconciles the bundled `NebariApp`. Keep its `ignoreDifferences` and `RespectIgnoreDifferences=true`: they stop Argo CD from replacing the generated Grafana password on each sync.
 
 ### Local Development
 
@@ -73,9 +80,11 @@ Prerequisites: Docker, [ctlptl](https://github.com/tilt-dev/ctlptl), [Tilt](http
 ```bash
 make up       # Create k3d cluster + start Tilt dev loop
               # UI: http://localhost:10350
-              # Grafana: http://localhost:3000
+              # Grafana: http://localhost:3000 (admin / local-dev-only)
 make down     # Tear down Tilt + delete k3d cluster
 ```
+
+Development-only settings live in [`dev/values.yaml`](dev/values.yaml), which the Tiltfile passes to the chart. Keep them out of `chart/values.yaml`: those are the defaults every install gets.
 
 ## Configuration
 
