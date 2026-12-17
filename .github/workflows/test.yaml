@@ -161,14 +161,125 @@ jobs:
           kubectl port-forward svc/lgtm-pack-grafana 3000:80 &
           PF_PID=$!
           sleep 5
+          PASSWORD="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d)"
+          echo "=== The published default login must be rejected ==="
+          CODE="$(curl -sS -o /dev/null -w '%{http_code}' -u admin:admin http://localhost:3000/api/user)"
+          if [ "$CODE" != "401" ]; then
+            echo "FAIL: admin/admin returned ${CODE}, expected 401"
+            exit 1
+          fi
           echo "=== Checking datasources ==="
-          curl -sS -u admin:admin http://localhost:3000/api/datasources
+          curl -sS -u "admin:${PASSWORD}" http://localhost:3000/api/datasources
           echo ""
           # Verify Loki datasource exists
-          curl -sS -u admin:admin http://localhost:3000/api/datasources | grep -q '"name":"Loki"'
+          curl -sS -u "admin:${PASSWORD}" http://localhost:3000/api/datasources | grep -q '"name":"Loki"'
           RESULT=$?
           kill $PF_PID 2>/dev/null || true
           exit $RESULT
+
+      # What an upgrade from 0.2.2 with persistent storage looks like: the
+      # database already holds "admin", and the Secret holds something else.
+      - name: Test that a stored default password is replaced
+        run: |
+          set -e
+          login() { curl -s -o /dev/null -w '%{http_code}' -u "admin:$1" http://localhost:3000/api/user; }
+          expect() {
+            CODE="$(login "$2")"
+            if [ "$CODE" != "$1" ]; then
+              echo "FAIL: $3 returned ${CODE}, expected $1"
+              kubectl logs deploy/lgtm-pack-grafana -c grafana | grep 'admin-password hook' || true
+              exit 1
+            fi
+          }
+          forward() {
+            kubectl port-forward svc/lgtm-pack-grafana 3000:80 >/dev/null &
+            PF_PID=$!
+            timeout 60 bash -c 'until curl -sf -o /dev/null http://localhost:3000/api/health; do sleep 1; done'
+          }
+          PASSWORD="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d)"
+          POD="$(kubectl get pod -l app.kubernetes.io/name=grafana -o name)"
+
+          restart() {
+            kubectl exec "$POD" -c grafana -- kill 1
+            kubectl wait "$POD" --timeout=2m \
+              --for=jsonpath='{.status.containerStatuses[?(@.name=="grafana")].restartCount}'="$1"
+            kubectl wait "$POD" --for=condition=ready --timeout=3m
+            kubectl logs "$POD" -c grafana | grep "admin-password hook: $2"
+          }
+
+          echo "=== A quick restart must not add a failed admin login ==="
+          restart 1 "default password not in use when last checked"
+
+          echo "=== Store the old default password ==="
+          printf admin | kubectl exec -i "$POD" -c grafana -- \
+            grafana cli --homepath /usr/share/grafana admin reset-admin-password --password-from-stdin
+          kubectl exec "$POD" -c grafana -- rm /var/lib/grafana/.admin-password-checked
+          forward
+          expect 200 admin "admin/admin before the restart"
+          kill "$PF_PID"; wait "$PF_PID" || true
+
+          echo "=== Restart the container, which keeps the database ==="
+          restart 2 "replaced the default password"
+          forward
+          expect 401 admin "admin/admin after the restart"
+          expect 200 "$PASSWORD" "the Secret's password after the restart"
+          kill "$PF_PID"; wait "$PF_PID" || true
+
+      # A disabled admin must not stop Grafana from starting, and enabling the
+      # account again must not bring back the stored "admin".
+      - name: Test that a disabled admin does not stop Grafana
+        run: |
+          set -e
+          API=http://localhost:3000/api
+          forward() {
+            kubectl port-forward svc/lgtm-pack-grafana 3000:80 >/dev/null &
+            PF_PID=$!
+            timeout 60 bash -c 'until curl -sf -o /dev/null http://localhost:3000/api/health; do sleep 1; done'
+          }
+          restart() {
+            kubectl exec "$POD" -c grafana -- kill 1
+            kubectl wait "$POD" --timeout=3m \
+              --for=jsonpath='{.status.containerStatuses[?(@.name=="grafana")].restartCount}'="$1"
+            kubectl wait "$POD" --for=condition=ready --timeout=3m
+            kubectl logs "$POD" -c grafana | grep "admin-password hook: $2"
+          }
+          PASSWORD="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d)"
+          POD="$(kubectl get pod -l app.kubernetes.io/name=grafana -o name)"
+
+          echo "=== Disable the admin while it holds the old default password ==="
+          forward
+          ID="$(curl -sf -u "admin:$PASSWORD" "$API/user" | yq -p json .id)"
+          OTHER="$(curl -sf -u "admin:$PASSWORD" -H 'Content-Type: application/json' \
+            -d '{"login":"other","password":"other-admin"}' "$API/admin/users" | yq -p json .id)"
+          curl -sf -u "admin:$PASSWORD" -X PUT -H 'Content-Type: application/json' \
+            -d '{"isGrafanaAdmin":true}' "$API/admin/users/$OTHER/permissions"
+          printf admin | kubectl exec -i "$POD" -c grafana -- \
+            grafana cli --homepath /usr/share/grafana admin reset-admin-password --password-from-stdin
+          curl -sf -u other:other-admin -X POST "$API/admin/users/$ID/disable"
+          kill "$PF_PID"; wait "$PF_PID" || true
+          restart 3 "replaced the default password of the disabled admin account"
+
+          echo "=== Enable it again ==="
+          forward
+          curl -sf -u other:other-admin -X POST "$API/admin/users/$ID/enable"
+          OLD="$(curl -s -o /dev/null -w '%{http_code}' -u admin:admin "$API/user")"
+          NEW="$(curl -s -o /dev/null -w '%{http_code}' -u "admin:$PASSWORD" "$API/user")"
+          kill "$PF_PID"; wait "$PF_PID" || true
+          if [ "$OLD" != "401" ] || [ "$NEW" != "200" ]; then
+            echo "FAIL: admin/admin returned ${OLD}, expected 401; the Secret's password returned ${NEW}, expected 200"
+            exit 1
+          fi
+
+      - name: Test that an upgrade keeps the generated password
+        run: |
+          set -e
+          BEFORE="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}')"
+          helm upgrade lgtm-pack chart --namespace default --reuse-values --timeout 10m
+          AFTER="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}')"
+          if [ -z "$BEFORE" ] || [ "$BEFORE" != "$AFTER" ]; then
+            echo "FAIL: helm upgrade changed the generated admin password"
+            exit 1
+          fi
 
       - name: Wait for Mimir
         run: |

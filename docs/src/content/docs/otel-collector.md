@@ -72,7 +72,7 @@ An earlier design tried to patch NIC's chart-rendered collector ConfigMap in pla
 Argo CD `ignoreDifferences` protecting the patch. That hits upstream bug
 [argo-cd#7478](https://github.com/argoproj/argo-cd/issues/7478): the apply step writes the
 full rendered resource on every sync regardless of `ignoreDifferences`, clobbering the
-patch.
+patch, unless the `Application` also sets `RespectIgnoreDifferences=true`.
 
 Keeping the override in its own ConfigMap means NIC and this chart never write to the same
 Kubernetes resource, so Argo CD is never asked to choose between conflicting desired

@@ -31,7 +31,8 @@ helm upgrade lgtm-pack nebari/nebari-lgtm-pack \
 
 Consumers follow the mode on their own. The Grafana datasource URL and the OTel
 collector's metrics exporter are both built from the `mimir-host` and `mimir-port`
-helpers, which switch on the same flag — nothing else needs editing.
+helpers, which switch on the same flag — nothing else needs editing. If you changed the
+Grafana admin password in the UI, restart the Grafana pod so it loads the new URL.
 
 :::caution[Switching modes does not migrate data]
 The two topologies use different storage backends. Blocks written by monolithic Mimir on

@@ -80,14 +80,70 @@ These are chart defaults you may want to know about before overriding them.
 
 | Value | Default here | Why |
 |---|---|---|
-| `grafana.adminUser` / `adminPassword` | `admin` / `admin` | Development convenience. **Override for any shared cluster.** |
+| `grafana.adminUser` | `admin` | Name of the local admin account. |
+| `grafana.adminPassword` | unset | Generated when unset. See [below](#grafana-admin-password). |
+| `grafana.admin.existingSecret` | `<release>-grafana-admin` | The Secret this chart generates. |
+| `grafana.initChownData.securityContext` | adds `DAC_OVERRIDE` | Without it, Grafana with persistent storage cannot restart. |
+| `grafana.lifecycleHooks.postStart` | replaces `admin` | Stops Grafana databases from older versions accepting the password `admin`. |
 | `grafana.sidecar.datasources.enabled` | `true` | Picks up the chart's datasource ConfigMap. |
+| `grafana.sidecar.datasources.initDatasources` | `true` | Loads datasources before Grafana starts, as a native sidecar (Kubernetes 1.29+). |
+| `grafana.sidecar.dashboards.skipReload` | `true` | Grafana polls for dashboards every 30s, so the sidecar does not need the admin password. |
 | `grafana.sidecar.dashboards.searchNamespace` | `ALL` | Lets other packs contribute dashboards from their own namespaces. |
 | `grafana.sidecar.dashboards.folderAnnotation` | `grafana_folder` | Honors the folder annotation; required with `foldersFromFilesStructure`. |
 | `grafana.sidecar.dashboards.provider.foldersFromFilesStructure` | `true` | Without it every dashboard lands in General. |
 | `grafana.service.type` | `ClusterIP` | Routing is the `NebariApp`'s job. |
 | `grafana.image.tag` | `12.4.17` | Newer than the subchart's default, which no longer gets security fixes. |
 | `grafana.envFromConfigMaps` | `grafana-oauth-config` (optional) | Injects the OAuth environment when Keycloak is configured. |
+
+#### Grafana admin password
+
+The chart generates a random password into the Secret `<release>-grafana-admin` and keeps it
+across `helm upgrade`. Under Argo CD, also use the `ignoreDifferences` settings in
+[Deploying on Nebari](/deployment/).
+
+To manage it yourself, create a Secret with the keys `admin-user` and `admin-password` and
+name it:
+
+```yaml
+grafana:
+  admin:
+    existingSecret: my-grafana-admin
+```
+
+The password in the Secret is only the *initial* one: Grafana reads it when it creates its
+database. After that, change it in the Grafana UI. Without `grafana.persistence`, a new pod
+creates a new database and goes back to the Secret's password.
+
+After a UI change, the datasource sidecar can no longer ask Grafana to reload. Restart the
+Grafana pod to apply datasource changes. Dashboards still update on their own. Each
+datasource edit is also one failed login for the admin, and Grafana blocks a login name for
+up to five minutes after five failures.
+
+To read the generated password:
+
+```bash
+kubectl -n monitoring get secret lgtm-pack-grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d; echo
+```
+
+A password changed in the UI is not written back to the Secret, and Grafana stores only a
+hash, so it cannot be read back. Save it in a password manager. If it is lost, reset it to
+the Secret's value:
+
+```bash
+kubectl -n monitoring get secret lgtm-pack-grafana-admin \
+  -o jsonpath='{.data.admin-password}' | base64 -d |
+  kubectl -n monitoring exec -i deploy/lgtm-pack-grafana -c grafana -- \
+  grafana cli --homepath /usr/share/grafana admin reset-admin-password --password-from-stdin
+```
+
+The password `admin` is never accepted. The chart refuses to render with it, and Grafana
+refuses to start if your own Secret holds it.
+
+A `postStart` hook replaces `admin` in databases that older chart versions created. Setting
+your own `grafana.lifecycleHooks.postStart` removes that check. When the password is not
+`admin`, the check is one failed login for the admin, so each pod runs it at most once every
+five minutes.
 
 ### Loki
 
@@ -119,7 +175,8 @@ kubelet scrape jobs — see [Dashboards](/dashboards/#what-they-need-to-show-dat
 ```yaml
 # Production-ish install
 grafana:
-  adminPassword: <from a secret, not here>
+  admin:
+    existingSecret: my-grafana-admin
   persistence:
     enabled: true
     size: 10Gi
@@ -148,8 +205,8 @@ nebariapp:
 ```
 
 :::caution[Do not put secrets in values]
-`grafana.adminPassword` and any object-store credentials should come from a Kubernetes
-Secret, not from a values file committed to a GitOps repository. For Mimir's object store,
+A Grafana admin password you choose and any object-store credentials should come from a
+Kubernetes Secret, not from a values file committed to a GitOps repository. For Mimir's object store,
 inject credentials with `global.extraEnvFrom` — see
 [Mimir deployment modes](/mimir-modes/#using-a-cloud-bucket).
 :::

@@ -192,4 +192,5 @@ helm install lgtm-pack nebari/nebari-lgtm-pack --set nebariapp.enabled=false
 ```
 
 No `NebariApp`, no OAuth ConfigMap. Reach Grafana by port-forward or your own Ingress, and
-sign in with `grafana.adminUser` / `grafana.adminPassword`.
+sign in as `admin` with the
+[generated password](/configuration/#grafana-admin-password).

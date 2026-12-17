@@ -1,0 +1,10 @@
+# Values for local development only. Never use these on a shared cluster.
+# The Tiltfile passes this file; the chart does not load it on its own.
+
+nebariapp:
+  # No nebari-operator on a bare k3d cluster, so nothing reconciles a NebariApp.
+  enabled: false
+
+grafana:
+  # Fixed so the login survives Tilt re-rendering the chart on every save.
+  adminPassword: local-dev-only
