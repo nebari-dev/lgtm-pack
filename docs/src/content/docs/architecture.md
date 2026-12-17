@@ -12,7 +12,7 @@ override that feeds it all.
 
 | Piece | Source |
 |---|---|
-| Grafana | `grafana` subchart, 10.5.15 |
+| Grafana | `grafana` subchart, 10.5.15, image pinned to 12.4.17 |
 | Loki | `loki` subchart, 6.53.0 |
 | Tempo | `tempo` subchart, 1.24.4 |
 | Mimir (distributed) | `mimir-distributed` subchart, 6.0.5 — conditional |

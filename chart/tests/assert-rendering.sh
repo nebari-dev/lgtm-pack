@@ -49,6 +49,12 @@ assert_contains DEFAULT_OUT 'rule_path: /data/ruler' \
 assert_not_contains DIST_OUT 'serviceName: test-mimir$' \
   "distributed mode must not render the monolithic StatefulSet"
 
+# --- Grafana image: pinned, because the subchart default gets no security fixes ---
+assert_not_contains DEFAULT_OUT 'image: "\?docker.io/grafana/grafana:12\.3\.' \
+  "Grafana must not fall back to the subchart's unsupported 12.3 image"
+assert_contains DEFAULT_OUT 'image: "\?docker.io/grafana/grafana:[0-9]' \
+  "Grafana must render a versioned image"
+
 # --- Distributed mode: shared object store, no filesystem "buckets" ---
 assert_contains DIST_OUT 'name: test-minio' \
   "distributed mode must deploy the bundled MinIO"
