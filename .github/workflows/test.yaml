@@ -225,8 +225,8 @@ jobs:
           expect 200 "$PASSWORD" "the Secret's password after the restart"
           kill "$PF_PID"; wait "$PF_PID" || true
 
-      # A disabled admin cannot sign in, so Grafana must still start. The stored
-      # "admin" has to go once the account is enabled again.
+      # A disabled admin must not stop Grafana from starting, and enabling the
+      # account again must not bring back the stored "admin".
       - name: Test that a disabled admin does not stop Grafana
         run: |
           set -e
@@ -257,13 +257,18 @@ jobs:
             grafana cli --homepath /usr/share/grafana admin reset-admin-password --password-from-stdin
           curl -sf -u other:other-admin -X POST "$API/admin/users/$ID/disable"
           kill "$PF_PID"; wait "$PF_PID" || true
-          restart 3 "the admin account is disabled"
+          restart 3 "replaced the default password of the disabled admin account"
 
           echo "=== Enable it again ==="
           forward
           curl -sf -u other:other-admin -X POST "$API/admin/users/$ID/enable"
+          OLD="$(curl -s -o /dev/null -w '%{http_code}' -u admin:admin "$API/user")"
+          NEW="$(curl -s -o /dev/null -w '%{http_code}' -u "admin:$PASSWORD" "$API/user")"
           kill "$PF_PID"; wait "$PF_PID" || true
-          restart 4 "replaced the default password"
+          if [ "$OLD" != "401" ] || [ "$NEW" != "200" ]; then
+            echo "FAIL: admin/admin returned ${OLD}, expected 401; the Secret's password returned ${NEW}, expected 200"
+            exit 1
+          fi
 
       - name: Test that an upgrade keeps the generated password
         run: |

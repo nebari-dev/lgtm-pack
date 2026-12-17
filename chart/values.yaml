@@ -164,16 +164,30 @@ grafana:
             cookies="$(mktemp)"
             trap 'rm -f "$cookies"' EXIT
 
+            # Grafana says an account is disabled only after accepting its password,
+            # and a disabled account cannot change it. Reset it from the command
+            # line, or "admin" works again as soon as someone enables the account.
+            # This resets user 1, the admin that Grafana creates with its database.
+            replace_disabled() {
+              if printf '%s' "$password" | grafana cli --homepath "${GF_PATHS_HOME:-/usr/share/grafana}" \
+                --config "${GF_PATHS_CONFIG:-/etc/grafana/grafana.ini}" \
+                admin reset-admin-password --password-from-stdin >/dev/null 2>&1; then
+                log "replaced the default password of the disabled admin account"
+              else
+                log "the admin account is disabled, and its default password could not be replaced"
+              fi
+              exit 0
+            }
+
             # Grafana reports a blocked login as a wrong password, so password
             # guessing could hide that "admin" still works. Failures are counted
             # per name typed, so try the account's email too.
-            disabled=
             for name in "$user" "${GF_SECURITY_ADMIN_EMAIL:-admin@localhost}"; do
               reply="$(printf '%s' "$change" | request -u "$name:admin" -X PUT -d @- "$url/api/user/password")"
               case "$reply" in
                 *'"User password changed"'*) log "replaced the default password"; exit 0 ;;
                 *password-auth.failed*) continue ;;
-                *identity.disabled*) disabled=1; continue ;;
+                *identity.disabled*) replace_disabled ;;
               esac
 
               # Basic auth may be off while the login form still accepts "admin".
@@ -181,7 +195,7 @@ grafana:
               case "$login" in
                 *'"Logged in"'*) ;;
                 *password-auth.failed*) continue ;;
-                *identity.disabled*) disabled=1; continue ;;
+                *identity.disabled*) replace_disabled ;;
                 *auth.client.notConfigured*) log "password sign-in is off, nothing to do"; exit 0 ;;
                 *) log "could not check the default password: $reply $login"; exit 1 ;;
               esac
@@ -191,12 +205,6 @@ grafana:
                 *) log "could not replace the default password: $reply"; exit 1 ;;
               esac
             done
-            # A disabled account cannot sign in, but still holds "admin". Do not
-            # record this check, so the next start replaces it if re-enabled.
-            if [ -n "$disabled" ]; then
-              log "the admin account is disabled and still has the default password"
-              exit 0
-            fi
             touch "$checked" || log "could not write $checked"
             log "default password not in use"
 
