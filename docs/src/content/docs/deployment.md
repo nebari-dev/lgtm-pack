@@ -157,7 +157,8 @@ kubectl -n monitoring get nebariapp,httproute
 Bump `targetRevision` and commit. With `automated` sync on, Argo CD applies it; otherwise
 sync manually. Helm hooks run on upgrade too, so the collector DaemonSet is rolled again
 and picks up any endpoint change — which is what makes switching Mimir modes a one-line
-values edit.
+values edit. If you changed the Grafana admin password in the UI, also restart the Grafana
+pod after a switch.
 
 Note that switching modes does not migrate metrics data between the PVC and the object
 store. See [Mimir deployment modes](/mimir-modes/).

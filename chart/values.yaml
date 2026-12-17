@@ -120,9 +120,13 @@ grafana:
           - /bin/sh
           - -c
           - |
-            url=http://localhost:3000
+            port="${GF_SERVER_HTTP_PORT:-{{ dig "server" "http_port" 3000 (index .Values "grafana.ini") }}}"
+            case "${GF_SERVER_PROTOCOL:-{{ dig "server" "protocol" "http" (index .Values "grafana.ini") }}}" in
+              https|h2) url="https://localhost:$port" ;;
+              *) url="http://localhost:$port" ;;
+            esac
             log() { echo "admin-password hook: $*" > /proc/1/fd/1; }
-            request() { curl -s --noproxy '*' --max-time 30 -H 'Content-Type: application/json' "$@"; }
+            request() { curl -sk --noproxy '*' --max-time 30 -H 'Content-Type: application/json' "$@"; }
             escape() { printf '%s' "$1" | sed 's/[\\"]/\\&/g'; }
 
             user="${GF_SECURITY_ADMIN_USER:-admin}"
@@ -146,14 +150,23 @@ grafana:
               sleep 1
             done
 
+            # Each check below is a failed login for the admin when the password is
+            # not "admin", and Grafana blocks a login name after five failures in
+            # five minutes. Check once per five minutes, so that a crash loop
+            # cannot lock the admin out.
+            checked="${GF_PATHS_DATA:-/var/lib/grafana}/.admin-password-checked"
+            if [ -n "$(find "$checked" -mmin -5 2>/dev/null)" ]; then
+              log "default password not in use when last checked, less than 5 minutes ago"
+              exit 0
+            fi
+
             change="{\"oldPassword\":\"admin\",\"newPassword\":\"$(escape "$password")\"}"
             cookies="$(mktemp)"
             trap 'rm -f "$cookies"' EXIT
 
-            # Grafana blocks a login name after five failures in five minutes and
-            # reports it as a wrong password, so password guessing could hide
-            # that "admin" still works. Failures are counted per name typed, so
-            # try the account's email too.
+            # Grafana reports a blocked login as a wrong password, so password
+            # guessing could hide that "admin" still works. Failures are counted
+            # per name typed, so try the account's email too.
             for name in "$user" "${GF_SECURITY_ADMIN_EMAIL:-admin@localhost}"; do
               reply="$(printf '%s' "$change" | request -u "$name:admin" -X PUT -d @- "$url/api/user/password")"
               case "$reply" in
@@ -175,7 +188,18 @@ grafana:
                 *) log "could not replace the default password: $reply"; exit 1 ;;
               esac
             done
+            touch "$checked" || log "could not write $checked"
             log "default password not in use"
+
+  # With persistence on, this init container runs `chown -R` as root. Grafana
+  # creates directories only it can open, so without DAC_OVERRIDE the chown fails
+  # and Grafana never starts again, which would also block upgrades.
+  initChownData:
+    securityContext:
+      capabilities:
+        add:
+          - CHOWN
+          - DAC_OVERRIDE
 
   # Datasources are provisioned via templates/grafana-datasources.yaml ConfigMap
   # which uses Helm templating to resolve in-cluster service URLs.
@@ -184,7 +208,7 @@ grafana:
     # The sidecars sign in with the Secret's password, which stops working once
     # an admin changes it in the UI. So Grafana polls for dashboards instead, and
     # datasources are also loaded before it starts. After a UI change, datasource
-    # edits need a Grafana restart.
+    # edits need a Grafana restart, and each edit is one failed admin login.
     datasources:
       enabled: true
       initDatasources: true

@@ -83,6 +83,7 @@ These are chart defaults you may want to know about before overriding them.
 | `grafana.adminUser` | `admin` | Name of the local admin account. |
 | `grafana.adminPassword` | unset | Generated when unset. See [below](#grafana-admin-password). |
 | `grafana.admin.existingSecret` | `<release>-grafana-admin` | The Secret this chart generates. |
+| `grafana.initChownData.securityContext` | adds `DAC_OVERRIDE` | Without it, Grafana with persistent storage cannot restart. |
 | `grafana.lifecycleHooks.postStart` | replaces `admin` | Stops Grafana databases from older versions accepting the password `admin`. |
 | `grafana.sidecar.datasources.enabled` | `true` | Picks up the chart's datasource ConfigMap. |
 | `grafana.sidecar.datasources.initDatasources` | `true` | Loads datasources before Grafana starts, as a native sidecar (Kubernetes 1.29+). |
@@ -113,7 +114,9 @@ database. After that, change it in the Grafana UI. Without `grafana.persistence`
 creates a new database and goes back to the Secret's password.
 
 After a UI change, the datasource sidecar can no longer ask Grafana to reload. Restart the
-Grafana pod to apply datasource changes. Dashboards still update on their own.
+Grafana pod to apply datasource changes. Dashboards still update on their own. Each
+datasource edit is also one failed login for the admin, and Grafana blocks a login name for
+up to five minutes after five failures.
 
 To read the generated password:
 
@@ -135,6 +138,11 @@ kubectl -n monitoring get secret lgtm-pack-grafana-admin \
 
 The password `admin` is never accepted. The chart refuses to render with it, and Grafana
 refuses to start if your own Secret holds it.
+
+A `postStart` hook replaces `admin` in databases that older chart versions created. Setting
+your own `grafana.lifecycleHooks.postStart` removes that check. When the password is not
+`admin`, the check is one failed login for the admin, so each pod runs it at most once every
+five minutes.
 
 ### Loki
 
