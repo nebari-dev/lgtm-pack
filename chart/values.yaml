@@ -168,10 +168,11 @@ grafana:
             # and a disabled account cannot change it. Reset it from the command
             # line, or "admin" works again as soon as someone enables the account.
             # This resets user 1, the admin that Grafana creates with its database.
+            # The command exits 0 even when it fails, so look for its message.
             replace_disabled() {
               if printf '%s' "$password" | grafana cli --homepath "${GF_PATHS_HOME:-/usr/share/grafana}" \
                 --config "${GF_PATHS_CONFIG:-/etc/grafana/grafana.ini}" \
-                admin reset-admin-password --password-from-stdin >/dev/null 2>&1; then
+                admin reset-admin-password --password-from-stdin 2>&1 | grep -q 'Admin password changed successfully'; then
                 log "replaced the default password of the disabled admin account"
               else
                 log "the admin account is disabled, and its default password could not be replaced"
