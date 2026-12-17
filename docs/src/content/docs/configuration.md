@@ -86,6 +86,7 @@ These are chart defaults you may want to know about before overriding them.
 | `grafana.sidecar.dashboards.folderAnnotation` | `grafana_folder` | Honors the folder annotation; required with `foldersFromFilesStructure`. |
 | `grafana.sidecar.dashboards.provider.foldersFromFilesStructure` | `true` | Without it every dashboard lands in General. |
 | `grafana.service.type` | `ClusterIP` | Routing is the `NebariApp`'s job. |
+| `grafana.image.tag` | `12.4.17` | Newer than the subchart's default, which no longer gets security fixes. |
 | `grafana.envFromConfigMaps` | `grafana-oauth-config` (optional) | Injects the OAuth environment when Keycloak is configured. |
 
 ### Loki
