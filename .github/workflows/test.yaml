@@ -199,6 +199,17 @@ jobs:
           PASSWORD="$(kubectl get secret lgtm-pack-grafana-admin -o jsonpath='{.data.admin-password}' | base64 -d)"
           POD="$(kubectl get pod -l app.kubernetes.io/name=grafana -o name)"
 
+          restart() {
+            kubectl exec "$POD" -c grafana -- kill 1
+            kubectl wait "$POD" --timeout=2m \
+              --for=jsonpath='{.status.containerStatuses[?(@.name=="grafana")].restartCount}'="$1"
+            kubectl wait "$POD" --for=condition=ready --timeout=3m
+            kubectl logs "$POD" -c grafana | grep "admin-password hook: $2"
+          }
+
+          echo "=== A quick restart must not add a failed admin login ==="
+          restart 1 "default password not in use when last checked"
+
           echo "=== Store the old default password ==="
           printf admin | kubectl exec -i "$POD" -c grafana -- \
             grafana cli --homepath /usr/share/grafana admin reset-admin-password --password-from-stdin
@@ -208,11 +219,7 @@ jobs:
           kill "$PF_PID"; wait "$PF_PID" || true
 
           echo "=== Restart the container, which keeps the database ==="
-          kubectl exec "$POD" -c grafana -- kill 1
-          kubectl wait "$POD" --timeout=2m \
-            --for=jsonpath='{.status.containerStatuses[?(@.name=="grafana")].restartCount}'=1
-          kubectl wait "$POD" --for=condition=ready --timeout=3m
-          kubectl logs "$POD" -c grafana | grep 'admin-password hook: replaced the default password'
+          restart 2 "replaced the default password"
           forward
           expect 401 admin "admin/admin after the restart"
           expect 200 "$PASSWORD" "the Secret's password after the restart"
@@ -250,13 +257,13 @@ jobs:
             grafana cli --homepath /usr/share/grafana admin reset-admin-password --password-from-stdin
           curl -sf -u other:other-admin -X POST "$API/admin/users/$ID/disable"
           kill "$PF_PID"; wait "$PF_PID" || true
-          restart 2 "the admin account is disabled"
+          restart 3 "the admin account is disabled"
 
           echo "=== Enable it again ==="
           forward
           curl -sf -u other:other-admin -X POST "$API/admin/users/$ID/enable"
           kill "$PF_PID"; wait "$PF_PID" || true
-          restart 3 "replaced the default password"
+          restart 4 "replaced the default password"
 
       - name: Test that an upgrade keeps the generated password
         run: |

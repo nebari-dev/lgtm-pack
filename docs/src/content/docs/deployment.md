@@ -171,6 +171,11 @@ left alone. Kubernetes 1.29 or newer is required.
 
 - Add `ignoreDifferences` and `RespectIgnoreDifferences=true` from the manifest above.
 - Remove `grafana.adminPassword: admin` if you set it. The chart refuses to render with it.
+- If Grafana uses persistent storage and you never changed the password, check that its log
+  says `admin-password hook: replaced the default password`. Grafana does not say when a
+  login is blocked by too many failed attempts, so the hook can miss `admin` if both the
+  admin's username and email are blocked. If the line is missing, wait five minutes and
+  restart the Grafana pod.
 - If Grafana was reachable by people you do not trust and uses persistent storage, check it
   for users, service accounts and API keys you do not recognize. Changing the password does
   not remove them.
