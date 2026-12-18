@@ -68,10 +68,10 @@ Any Nebari software pack can ship a Grafana dashboard that is auto-provisioned a
 this pack's. No edits to this chart, and no hard dependency in either direction.
 
 Grafana's dashboard sidecar runs with `grafana.sidecar.dashboards.searchNamespace: ALL`. It
-watches **every** namespace for ConfigMaps (or Secrets) labeled `grafana_dashboard` and
-live-loads the JSON they contain within about 30 seconds — no Grafana restart. The grafana
-subchart grants the sidecar cluster-wide ConfigMap list/watch via a ClusterRole when
-`searchNamespace` is `ALL`.
+watches **every** namespace for ConfigMaps labeled `grafana_dashboard` and live-loads the
+JSON they contain within about 30 seconds, with no Grafana restart. This chart gives Grafana
+read access to ConfigMaps in every namespace, and no access to Secrets: a dashboard or
+datasource shipped as a Secret is not loaded.
 
 ### The contract
 
@@ -120,6 +120,33 @@ already provisions, by uid:
 
 ```json
 "datasource": { "type": "prometheus", "uid": "mimir" }
+```
+
+### Datasources that need a password
+
+Grafana cannot read Secrets through the Kubernetes API, so ship the datasource as a
+ConfigMap in Grafana's namespace and pass in only the password, as an environment variable:
+
+```yaml
+# ConfigMap labeled grafana_datasource: "1"
+data:
+  my-db.yaml: |
+    apiVersion: 1
+    datasources:
+      - name: My DB
+        type: grafana-postgresql-datasource
+        url: my-db.my-pack.svc.cluster.local:5432
+        user: grafana_ro
+        secureJsonData:
+          password: $__env{MY_DB_PASSWORD}
+```
+
+```yaml
+# This chart's values. The Secret must be in Grafana's namespace.
+grafana:
+  envValueFrom:
+    MY_DB_PASSWORD:
+      secretKeyRef: { name: my-db-grafana, key: password }
 ```
 
 ### Folders

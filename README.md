@@ -147,7 +147,7 @@ Any Nebari software pack can ship a Grafana dashboard that is auto-provisioned a
 
 **How it works**
 
-Grafana's dashboard sidecar runs with `grafana.sidecar.dashboards.searchNamespace=ALL` (the default in this chart). It watches **every** namespace for ConfigMaps (or Secrets) labeled `grafana_dashboard` and live-loads the JSON they contain into Grafana within ~30s — no Grafana restart. The grafana subchart grants the sidecar cluster-wide ConfigMap list/watch via a ClusterRole when `searchNamespace=ALL`.
+Grafana's dashboard sidecar runs with `grafana.sidecar.dashboards.searchNamespace=ALL` (the default in this chart). It watches **every** namespace for ConfigMaps labeled `grafana_dashboard` and live-loads the JSON they contain into Grafana within ~30s — no Grafana restart. This chart gives Grafana read access to ConfigMaps in every namespace, and no access to Secrets. For a datasource that needs a password, see [Dashboards](docs/src/content/docs/dashboards.md#datasources-that-need-a-password).
 
 **Contract**
 

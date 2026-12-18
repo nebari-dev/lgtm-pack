@@ -37,6 +37,21 @@ Rendered by this chart, not a subchart. Ignored entirely when
 
 See [Mimir deployment modes](/mimir-modes/) for the trade-offs.
 
+## `rbac`: Grafana and Promtail permissions
+
+The subcharts' own roles for these two lead to every Secret in the cluster, so this chart
+turns them off and creates narrower ones.
+
+| Value | Default | Purpose |
+|---|---|---|
+| `rbac.grafana.create` | `true` | Let Grafana read ConfigMaps in every namespace, or only in its own with `grafana.rbac.namespaced: true`. Then also set every enabled `grafana.sidecar.*.searchNamespace` to Grafana's namespace, or the sidecars cannot start. |
+| `rbac.promtail.create` | `true` | Let Promtail look up pods, nodes, services and endpoints. |
+
+Set either to `false` to manage that component's RBAC yourself. Set `grafana.rbac.create` or
+`promtail.rbac.create` to `true` to go back to the subchart's role, including its access to
+Secrets. `grafana.rbac.useExistingRole` and `useExistingClusterRole` need
+`grafana.rbac.create: true`.
+
 ## `nebariapp` — Nebari integration
 
 | Value | Default | Purpose |
@@ -85,6 +100,8 @@ These are chart defaults you may want to know about before overriding them.
 | `grafana.admin.existingSecret` | `<release>-grafana-admin` | The Secret this chart generates. |
 | `grafana.initChownData.securityContext` | adds `DAC_OVERRIDE` | Without it, Grafana with persistent storage cannot restart. |
 | `grafana.lifecycleHooks.postStart` | replaces `admin` | Stops Grafana databases from older versions accepting the password `admin`. |
+| `grafana.rbac.create` | `false` | The subchart's role can read every Secret in the cluster. This chart grants read access to ConfigMaps only. See [`rbac`](#rbac-grafana-and-promtail-permissions). |
+| `grafana.sidecar.*.resource` | `configmap` | Grafana has no permission to read Secrets. |
 | `grafana.sidecar.datasources.enabled` | `true` | Picks up the chart's datasource ConfigMap. |
 | `grafana.sidecar.datasources.initDatasources` | `true` | Loads datasources before Grafana starts, as a native sidecar (Kubernetes 1.29+). |
 | `grafana.sidecar.dashboards.skipReload` | `true` | Grafana polls for dashboards every 30s, so the sidecar does not need the admin password. |
@@ -151,6 +168,9 @@ SingleBinary mode, one replica, `auth_enabled: false`, replication factor 1, TSD
 v13 on filesystem storage, 10Gi PVC. The read, write, backend, gateway, chunks-cache, and
 results-cache components are all disabled — they belong to the scalable deployment modes.
 
+`loki.sidecar.rules.enabled` is `false`. That sidecar loads Loki alerting rules from labeled
+ConfigMaps and Secrets, and needs read access to every Secret in the cluster to do it.
+
 ### Tempo
 
 Local trace storage at `/var/tempo/traces` with a WAL at `/var/tempo/wal`, 10Gi PVC, OTLP
@@ -169,6 +189,10 @@ respectively) so the `role: pod` discovery in NIC's OTel collector finds them. T
 deploys the exporters but no scraper, so without that collector nothing pulls them into
 Mimir. The Kubernetes Views dashboards additionally need the collector's cAdvisor and
 kubelet scrape jobs — see [Dashboards](/dashboards/#what-they-need-to-show-data).
+
+`kube-state-metrics.collectors` is the subchart's default list without `secrets`, because
+counting Secrets needs permission to read them all. The *Kubernetes Resource Count* panel in
+two Kubernetes Views dashboards shows no Secrets count as a result.
 
 ## Common overrides
 

@@ -32,7 +32,7 @@ spec:
   source:
     chart: nebari-lgtm-pack
     repoURL: https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
-    targetRevision: 0.3.0
+    targetRevision: 0.3.1
     helm:
       releaseName: lgtm-pack
       values: |
@@ -179,3 +179,42 @@ left alone. Kubernetes 1.29 or newer is required.
 - If Grafana was reachable by people you do not trust and uses persistent storage, check it
   for users, service accounts and API keys you do not recognize. Changing the password does
   not remove them.
+
+### Upgrading from 0.3.0 or earlier
+
+Grafana, Loki and kube-state-metrics can no longer read Secrets, and Promtail can no longer
+run commands in other pods. Before you upgrade, check that nothing depends on it. This should
+return nothing:
+
+```bash
+for label in grafana_dashboard grafana_datasource grafana_alert grafana_notifier grafana_plugin loki_rule; do
+  kubectl get secrets -A -l "$label"
+done
+```
+
+Move anything they list to a ConfigMap. For datasources with a password, see
+[Datasources that need a password](/dashboards/#datasources-that-need-a-password).
+
+If you load Loki alerting rules from ConfigMaps labeled `loki_rule`, set
+`loki.sidecar.rules.enabled: true`, `loki.sidecar.rules.resource: configmap` and
+`loki.rbac.namespaced: true`. Loki can then read Secrets in its own namespace only.
+
+If you upgrade with Helm, do not use `--reuse-values`. It keeps the old chart's defaults,
+including the access to Secrets, so the chart refuses to render. Pass your values file, or
+use `--reset-then-reuse-values`. Afterwards, every answer here should be `no`. Replace
+`lgtm-pack` and `monitoring` with your release and namespace, because `kubectl` also says
+`no` for an account that does not exist:
+
+```bash
+for account in lgtm-pack-grafana lgtm-pack-loki lgtm-pack-kube-state-metrics lgtm-pack-promtail; do
+  kubectl auth can-i list secrets -A --as "system:serviceaccount:monitoring:$account"
+  kubectl auth can-i get nodes --subresource=proxy --as "system:serviceaccount:monitoring:$account"
+done
+```
+
+If you already set `grafana.rbac.create: false` or `promtail.rbac.create: false` and manage
+that RBAC yourself, also set `rbac.grafana.create: false` or `rbac.promtail.create: false`.
+Otherwise this chart adds its own role, including any `grafana.rbac.extraClusterRoleRules`.
+
+If you use `grafana.rbac.useExistingRole` or `grafana.rbac.useExistingClusterRole`, set
+`grafana.rbac.create: true`. Otherwise this chart's role replaces yours.

@@ -20,7 +20,7 @@ override that feeds it all.
 | Promtail | `promtail` subchart, 6.17.1 |
 | kube-state-metrics | `kube-state-metrics` subchart, 7.1.0 |
 | prometheus-node-exporter | `prometheus-node-exporter` subchart, 4.51.1 |
-| Datasources, generated admin password, OAuth env, dashboards, `NebariApp`, OTel override | this chart |
+| Datasources, generated admin password, Grafana and Promtail RBAC, OAuth env, dashboards, `NebariApp`, OTel override | this chart |
 
 The Mimir image tag is deliberately kept in lockstep with the `mimir-distributed`
 subchart's appVersion, so both deployment modes run the same Mimir release.
