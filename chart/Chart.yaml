@@ -14,6 +14,28 @@ dependencies:
   - name: loki
     version: 6.53.0
     repository: https://grafana.github.io/helm-charts
+  # The audit Loki: a second Loki that holds only audit events. Its values are
+  # under lokiAudit. Helm leaves a dependency on when none of its condition keys
+  # exists, as after `helm upgrade --reuse-values` from 0.3.1, which has no
+  # audit key; the second key then decides, and the Loki chart's own default
+  # for it is false.
+  # It is a newer Loki chart than the shared Loki's on purpose: the same chart
+  # version twice makes Helm render Loki's rollout-operator for the second copy,
+  # whatever its values say (helm/helm#11484). Its image is pinned in values.yaml
+  # to the shared Loki's version.
+  # The alias must sort after `loki`. Helm parses every subchart's templates
+  # into one set, in reverse order of their paths, and a `define` parsed later
+  # replaces one of the same name: the two Loki charts define the same helpers
+  # with different bodies, and whichever is parsed last serves both Lokis.
+  # `charts/lokiAudit/` sorts after `charts/loki/`, so the shared Loki's chart is
+  # parsed last and the shared Loki renders the same with audit on and off; the
+  # audit Loki's templates use the shared chart's helpers.
+  # chart/tests/assert-rendering.sh checks both.
+  - name: loki
+    version: 6.54.0
+    repository: https://grafana.github.io/helm-charts
+    alias: lokiAudit
+    condition: audit.enabled,lokiAudit.enterprise.enabled
   - name: tempo
     version: 1.24.4
     repository: https://grafana.github.io/helm-charts
