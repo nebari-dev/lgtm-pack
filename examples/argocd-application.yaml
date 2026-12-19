@@ -1,9 +1,11 @@
 # Two example Argo CD Applications — one per Mimir deployment mode.
 # Deploy ONE of them, not both: they are alternatives for the same release.
 #
-# On a NIC-managed cluster, copy the one you want into its own file under
-# apps/ in the GitOps repository NIC bootstraps (for example
-# apps/lgtm-pack.yaml) and commit it. NIC's root Application syncs apps/*.yaml.
+# Copy the one you want into its own file. Commit it to a GitOps path of your
+# own (synced by your own app-of-apps), or `kubectl apply -n argocd -f` it once.
+# Not into the apps/ folder of NIC's GitOps repository: NIC owns that folder
+# and `nic deploy --regen-apps` rewrites it. See
+# https://github.com/nebari-dev/nebari-infrastructure-core/blob/main/docs/operations/argocd-project-scoping.md
 #
 # Example 1: monolithic Mimir (default)
 # Single-binary Mimir StatefulSet with filesystem storage and 30d retention.
