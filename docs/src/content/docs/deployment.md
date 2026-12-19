@@ -3,14 +3,15 @@ title: Deploying on Nebari
 description: GitOps deployment of the Nebari LGTM Pack on a Nebari cluster.
 ---
 
-On a GitOps-managed Nebari cluster, deploy the pack by applying an Argo CD `Application`
-that sources the chart from the Nebari Helm repository. Two ready-to-edit manifests live in
+On a GitOps-managed Nebari cluster, deploy the pack by committing an Argo CD `Application`
+to the GitOps repository NIC syncs. The `Application` sources the chart from the Nebari Helm
+repository. Two ready-to-edit manifests live in
 [`examples/argocd-application.yaml`](https://github.com/nebari-dev/lgtm-pack/blob/main/examples/argocd-application.yaml)
 — one per [Mimir deployment mode](/mimir-modes/).
 
 :::caution[The example file holds two alternatives]
-Both documents describe the *same* release. Applying the file as-is would deploy only the
-last one. Copy the one you want into its own file first.
+Both documents describe the *same* release. Committing or applying the file as-is would
+deploy only the last one. Copy the one you want into its own file first.
 :::
 
 ## The manifest
@@ -27,7 +28,7 @@ metadata:
   finalizers:
     - resources-finalizer.argocd.argoproj.io
 spec:
-  project: default
+  project: nebari-apps
 
   source:
     chart: nebari-lgtm-pack
@@ -70,13 +71,28 @@ spec:
       backoff: { duration: 5s, factor: 2, maxDuration: 3m }
 ```
 
-Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values, then:
+Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values. Save the
+manifest as `apps/lgtm-pack.yaml` in the GitOps repository NIC bootstraps (under the
+repository path, if your NIC config sets one), then commit and push it:
 
 ```bash
-kubectl apply -f my-lgtm-application.yaml
+git add apps/lgtm-pack.yaml
+git commit -m "Add the LGTM pack"
+git push
 ```
 
+NIC's root Application, `nebari-root`, syncs every `*.yaml` file directly under `apps/`
+(not subdirectories), so it creates the `lgtm-pack` Application on its next sync. Keeping
+the manifest in git also means later changes, such as an upgrade, are a commit.
+
+On a cluster that NIC does not manage, you can `kubectl apply -f` the same manifest instead.
+Set `project` to an Argo CD project there that allows the chart repository, the
+`monitoring` namespace and the chart's cluster-scoped resources.
+
 ## What each part is doing
+
+**`project: nebari-apps`** is the Argo CD project NIC creates for software packs. NIC locks
+Argo CD's `default` project to deny-all, so an `Application` left in `default` never syncs.
 
 **`targetRevision`** pins a published chart version. Leave it pinned; `*` would let a chart
 release roll the whole observability stack unannounced.
@@ -153,6 +169,14 @@ kubectl -n monitoring get nebariapp,httproute
 ```
 
 ## Upgrading
+
+Moving to 0.3.x from an earlier release? Read
+[Upgrading from 0.2.2 or earlier](#upgrading-from-022-or-earlier) and
+[Upgrading from 0.3.0 or earlier](#upgrading-from-030-or-earlier) below before you bump
+`targetRevision`. If your `Application` still says `project: default`, change it to
+`project: nebari-apps` in the same commit. If you created it with `kubectl apply`, commit it
+to `apps/` first, as described in [The manifest](#the-manifest). It keeps the same name, so
+NIC's root Application adopts it instead of creating a second one.
 
 Bump `targetRevision` and commit. With `automated` sync on, Argo CD applies it; otherwise
 sync manually. Helm hooks run on upgrade too, so the collector DaemonSet is rolled again

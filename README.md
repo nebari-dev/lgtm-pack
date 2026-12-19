@@ -65,13 +65,19 @@ To choose the password yourself, see [Configuration](docs/src/content/docs/confi
 
 ### Deploy as an ArgoCD Application
 
-On a GitOps-managed Nebari cluster, deploy the pack by applying an ArgoCD `Application` that sources the chart from the Nebari Helm repository. Two complete, ready-to-edit manifests live at [`examples/argocd-application.yaml`](examples/argocd-application.yaml) — one for the default monolithic Mimir and one for the opt-in distributed mode. Copy the one you want into its own file (they are alternatives for the same release; applying the whole file would deploy only the last document) and apply it:
+On a GitOps-managed Nebari cluster, deploy the pack by committing an ArgoCD `Application` that sources the chart from the Nebari Helm repository. Two complete, ready-to-edit manifests live at [`examples/argocd-application.yaml`](examples/argocd-application.yaml) — one for the default monolithic Mimir and one for the opt-in distributed mode. Copy the one you want into its own file (they are alternatives for the same release; committing the whole file would deploy only the last document), save it as `apps/lgtm-pack.yaml` in the GitOps repository NIC bootstraps, and commit and push it. NIC's root Application syncs every `apps/*.yaml` file:
 
 ```bash
-kubectl apply -f my-lgtm-application.yaml
+git add apps/lgtm-pack.yaml
+git commit -m "Add the LGTM pack"
+git push
 ```
 
-Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values before applying. The example pins `targetRevision` to a published chart version and opts the `monitoring` namespace into Nebari management (`nebari.dev/managed: "true"`) so the nebari-operator reconciles the bundled `NebariApp`. Keep its `ignoreDifferences` and `RespectIgnoreDifferences=true`: they stop Argo CD from replacing the generated Grafana password on each sync.
+The example uses `project: nebari-apps`, the Argo CD project NIC creates for software packs; NIC locks the `default` project to deny-all. On a cluster that NIC does not manage, you can `kubectl apply -f` the manifest instead, with `project` set to a project that exists there.
+
+Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values before committing. The example pins `targetRevision` to a published chart version and opts the `monitoring` namespace into Nebari management (`nebari.dev/managed: "true"`) so the nebari-operator reconciles the bundled `NebariApp`. Keep its `ignoreDifferences` and `RespectIgnoreDifferences=true`: they stop Argo CD from replacing the generated Grafana password on each sync.
+
+Upgrading from 0.3.0 or earlier needs a few steps before you bump `targetRevision`; see [Upgrading](docs/src/content/docs/deployment.md#upgrading).
 
 ### Local Development
 

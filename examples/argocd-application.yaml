@@ -1,6 +1,10 @@
 # Two example Argo CD Applications — one per Mimir deployment mode.
 # Deploy ONE of them, not both: they are alternatives for the same release.
 #
+# On a NIC-managed cluster, copy the one you want into its own file under
+# apps/ in the GitOps repository NIC bootstraps (for example
+# apps/lgtm-pack.yaml) and commit it. NIC's root Application syncs apps/*.yaml.
+#
 # Example 1: monolithic Mimir (default)
 # Single-binary Mimir StatefulSet with filesystem storage and 30d retention.
 # No Mimir-specific values are needed — this is the chart default.
@@ -15,7 +19,9 @@ metadata:
   finalizers:
     - resources-finalizer.argocd.argoproj.io
 spec:
-  project: default
+  # NIC's project for software packs. NIC locks Argo CD's `default` project
+  # to deny-all, so an Application there cannot sync.
+  project: nebari-apps
 
   source:
     chart: nebari-lgtm-pack
@@ -82,7 +88,9 @@ metadata:
   finalizers:
     - resources-finalizer.argocd.argoproj.io
 spec:
-  project: default
+  # NIC's project for software packs. NIC locks Argo CD's `default` project
+  # to deny-all, so an Application there cannot sync.
+  project: nebari-apps
 
   source:
     chart: nebari-lgtm-pack
