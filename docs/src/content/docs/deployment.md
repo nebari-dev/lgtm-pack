@@ -3,14 +3,15 @@ title: Deploying on Nebari
 description: GitOps deployment of the Nebari LGTM Pack on a Nebari cluster.
 ---
 
-On a GitOps-managed Nebari cluster, deploy the pack by applying an Argo CD `Application`
-that sources the chart from the Nebari Helm repository. Two ready-to-edit manifests live in
+On a GitOps-managed Nebari cluster, deploy the pack as an Argo CD `Application` in the
+`nebari-apps` project. The `Application` sources the chart from the Nebari Helm repository.
+Two ready-to-edit manifests live in
 [`examples/argocd-application.yaml`](https://github.com/nebari-dev/lgtm-pack/blob/main/examples/argocd-application.yaml)
 — one per [Mimir deployment mode](/mimir-modes/).
 
 :::caution[The example file holds two alternatives]
-Both documents describe the *same* release. Applying the file as-is would deploy only the
-last one. Copy the one you want into its own file first.
+Both documents describe the *same* release. Committing or applying the file as-is would
+deploy only the last one. Copy the one you want into its own file first.
 :::
 
 ## The manifest
@@ -27,7 +28,7 @@ metadata:
   finalizers:
     - resources-finalizer.argocd.argoproj.io
 spec:
-  project: default
+  project: nebari-apps
 
   source:
     chart: nebari-lgtm-pack
@@ -70,13 +71,29 @@ spec:
       backoff: { duration: 5s, factor: 2, maxDuration: 3m }
 ```
 
-Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values, then:
+Set `nebariapp.hostname` and `nebariapp.keycloakHostname` to your cluster's values, then
+add the `Application` in one of two ways:
 
-```bash
-kubectl apply -f my-lgtm-application.yaml
-```
+- **Through your own GitOps path (recommended).** Commit the manifest to a directory you
+  own, synced by your own app-of-apps, for example a `packs/` directory in a repository
+  of yours. Later changes, such as an upgrade, are then a commit.
+- **As a one-off:** `kubectl apply -n argocd -f lgtm-pack.yaml`. Later changes are then
+  edits to the live `Application`.
+
+Do not put it in the `apps/` folder of the GitOps repository NIC bootstraps. That folder
+belongs to NIC: its root Application syncs it in the `foundational` project, and
+`nic deploy --regen-apps` rewrites it. See NIC's
+[Argo CD project scoping](https://github.com/nebari-dev/nebari-infrastructure-core/blob/main/docs/operations/argocd-project-scoping.md)
+for the rule.
+
+On a cluster that NIC does not manage, set `project` to an Argo CD project there that
+allows the chart repository, the `monitoring` namespace and the chart's cluster-scoped
+resources.
 
 ## What each part is doing
+
+**`project: nebari-apps`** is the Argo CD project NIC creates for software packs. NIC locks
+Argo CD's `default` project to deny-all, so an `Application` left in `default` never syncs.
 
 **`targetRevision`** pins a published chart version. Leave it pinned; `*` would let a chart
 release roll the whole observability stack unannounced.
@@ -153,6 +170,20 @@ kubectl -n monitoring get nebariapp,httproute
 ```
 
 ## Upgrading
+
+Moving to 0.3.x from an earlier release? Read
+[Upgrading from 0.2.2 or earlier](#upgrading-from-022-or-earlier) and
+[Upgrading from 0.3.0 or earlier](#upgrading-from-030-or-earlier) below before you bump
+`targetRevision`. If your `Application` still says `project: default`, change it to
+`project: nebari-apps` in the same change. If you keep the manifest in NIC's `apps/` folder,
+move it to a path of your own (see [The manifest](#the-manifest)), because
+`nic deploy --regen-apps` rewrites that folder. Do not just delete it there: NIC's root
+Application would prune the `Application`, and its finalizer deletes the whole stack. Add
+the annotation `argocd.argoproj.io/sync-options: Prune=false` first, let the root
+Application sync, then move the file and keep the annotation in the new copy. If you added
+it with `kubectl apply`, edit
+the live `Application` (`kubectl -n argocd edit application lgtm-pack`) instead of
+committing.
 
 Bump `targetRevision` and commit. With `automated` sync on, Argo CD applies it; otherwise
 sync manually. Helm hooks run on upgrade too, so the collector DaemonSet is rolled again
