@@ -290,6 +290,69 @@ let one application write under another's name. Call only with audit on.
 {{- end }}
 
 {{/*
+Refuse an audit route that would render without its check, or with a value
+that cannot work: Envoy Gateway checks no issuer when issuer is empty and no
+audience when audiences is empty, an Allow rule needs a group, a zero timeout
+means none (Gateway API), and signing keys fetched over plain http can be
+replaced by anyone on the path. Call only with audit on and a route asked
+for (hostname or issuer set).
+*/}}
+{{- define "nebari-lgtm-pack.audit.validateRoute" -}}
+{{- $route := .Values.audit.route -}}
+{{- if not (toString ($route.hostname | default "")) }}
+{{- fail "audit.route.hostname must not be empty: the audit route answers only on its own hostname. To render no route, leave out both audit.route.hostname and audit.route.issuer" }}
+{{- end }}
+{{- if not (and (kindIs "string" $route.hostname) (regexMatch "^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$" $route.hostname)) }}
+{{- fail (printf "audit.route.hostname must be one lowercase DNS name, with no scheme, port, path or wildcard, got %q: the audit route answers only on its own hostname" (toString $route.hostname)) }}
+{{- end }}
+{{- if not (toString ($route.issuer | default "")) }}
+{{- fail "audit.route.issuer must not be empty: without it Envoy Gateway accepts a token from any issuer" }}
+{{- end }}
+{{- $schemes := ternary "^(https|http)://[^ ]+$" "^https://[^ ]+$" (eq (toString $route.allowInsecureIssuer) "true") -}}
+{{- if not (and (kindIs "string" $route.issuer) (regexMatch $schemes $route.issuer)) }}
+{{- fail (printf "audit.route.issuer must be an https URL, got %q: Envoy fetches the signing keys from it (unless audit.route.jwksURI is set), and over http anyone on the path could replace them. Only for an issuer reached over a network you trust, such as an in-cluster test Keycloak, set audit.route.allowInsecureIssuer: true" (toString $route.issuer)) }}
+{{- end }}
+{{- if hasSuffix "/" $route.issuer }}
+{{- fail (printf "audit.route.issuer must not end with \"/\", got %q: it must be the token's iss exactly as Keycloak writes it (no trailing slash), or every token is refused with a 401" $route.issuer) }}
+{{- end }}
+{{- $jwks := include "nebari-lgtm-pack.audit.route.jwksURI" . -}}
+{{- if not (regexMatch $schemes $jwks) }}
+{{- fail (printf "audit.route.jwksURI must be an https URL, got %q: anyone who can answer it can supply signing keys and so any token. Only for keys fetched over a network you trust set audit.route.allowInsecureIssuer: true" $jwks) }}
+{{- end }}
+{{- if not (toString ($route.audience | default "")) }}
+{{- fail "audit.route.audience must not be empty: without it Envoy Gateway accepts a token for any audience. It must be the audience Tapas asks for" }}
+{{- end }}
+{{- if not (kindIs "string" $route.audience) }}
+{{- fail (printf "audit.route.audience must be one audience name, got %s: it must be the audience Tapas asks for" (kindOf $route.audience)) }}
+{{- end }}
+{{- $groupsOK := and (kindIs "slice" $route.groups) (gt (len (default list $route.groups)) 0) -}}
+{{- if $groupsOK }}
+{{- range $route.groups }}
+{{- if not (and (kindIs "string" .) (trim (toString .))) }}{{- $groupsOK = false }}{{- end }}
+{{- end }}
+{{- end }}
+{{- if not $groupsOK }}
+{{- fail "audit.route.groups must be a list of one or more group names: the route allows only a token whose groups claim holds one of them" }}
+{{- end }}
+{{- $timeout := toString ($route.timeout | default "") -}}
+{{- if not (and (regexMatch "^([0-9]{1,5}(h|m|s|ms)){1,4}$" $timeout) (regexMatch "[1-9]" $timeout)) }}
+{{- fail (printf "audit.route.timeout must be a Gateway API duration above zero such as 30s, got %q: without it, or with zero, which Gateway API reads as no timeout, a slow query ends as a reset instead of a 504" $timeout) }}
+{{- end }}
+{{- if not $route.parentRef }}
+{{- fail "audit.route.parentRef must name the Gateway listener the audit route attaches to" }}
+{{- end }}
+{{- end }}
+
+{{/*
+Where Envoy fetches the issuer's signing keys: audit.route.jwksURI, or
+Keycloak's address under the issuer.
+*/}}
+{{- define "nebari-lgtm-pack.audit.route.jwksURI" -}}
+{{- $route := .Values.audit.route -}}
+{{- $route.jwksURI | default (printf "%s/protocol/openid-connect/certs" (trimSuffix "/" (toString $route.issuer))) -}}
+{{- end }}
+
+{{/*
 The collector's labels. The audit Loki's NetworkPolicy admits pods with
 app.kubernetes.io/name audit-collector and this release's instance
 (audit.lokiAccess.collector).
