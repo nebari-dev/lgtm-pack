@@ -46,21 +46,20 @@ fails to render without it. See [Nebari integration](/nebari-integration/).
 | Workload | Kind | Purpose |
 |---|---|---|
 | `lgtm-pack-grafana` | Deployment | UI on service port `80` (container `3000`) |
-| `lgtm-pack-loki` | StatefulSet | Logs, SingleBinary mode, 10Gi PVC |
+| `lgtm-pack-loki` | StatefulSet | Logs, Monolithic (single-binary) mode, 10Gi PVC |
 | `lgtm-pack-tempo` | StatefulSet | Traces, 10Gi PVC |
 | `lgtm-pack-mimir` | StatefulSet | Metrics, `-target=all`, 20Gi PVC |
 | `lgtm-pack-promtail` | DaemonSet | Ships container logs to Loki |
 | `lgtm-pack-kube-state-metrics` | Deployment | Kubernetes object metrics |
 | `lgtm-pack-prometheus-node-exporter` | DaemonSet | Node CPU, memory, disk, network |
-| `loki-canary` | DaemonSet | Loki's own write/read self-test (upstream default) |
+| `lgtm-pack-loki-canary` | DaemonSet | Loki's own write/read self-test (upstream default) |
 
 Most resources are named after the Helm release, so a release named `obs` produces
 `obs-grafana`, `obs-loki`, and so on. Every endpoint this chart templates uses
 `.Release.Name`, so custom release names work throughout. Two exceptions are worth
 knowing when you go looking for something:
 
-- Some loki and tempo subchart resources are *not* release-prefixed — `loki-canary`,
-  `loki-headless`, and the `loki`, `loki-runtime`, and `tempo` ConfigMaps.
+- The `loki` and `tempo` ConfigMaps from the subcharts are *not* release-prefixed.
 - Resources this chart templates itself use Helm's fullname helper, which yields
   `<release>-nebari-lgtm-pack-*` (for example `lgtm-pack-nebari-lgtm-pack-datasources`)
   unless the release name already contains `nebari-lgtm-pack`.

@@ -11,13 +11,13 @@ subchart's own documentation.
 
 | Key | Chart | Version | Upstream values |
 |---|---|---|---|
-| `grafana.*` | grafana | 10.5.15 | [values](https://github.com/grafana/helm-charts/tree/main/charts/grafana) |
-| `loki.*` | loki | 6.53.0 | [values](https://github.com/grafana/loki/tree/main/production/helm/loki) |
-| `tempo.*` | tempo | 1.24.4 | [values](https://github.com/grafana/helm-charts/tree/main/charts/tempo) |
-| `mimir-distributed.*` | mimir-distributed | 6.0.5 | [values](https://github.com/grafana/mimir/tree/main/operations/helm/charts/mimir-distributed) |
-| `promtail.*` | promtail | 6.17.1 | [values](https://github.com/grafana/helm-charts/tree/main/charts/promtail) |
-| `kube-state-metrics.*` | kube-state-metrics | 7.1.0 | [values](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-state-metrics) |
-| `prometheus-node-exporter.*` | prometheus-node-exporter | 4.51.1 | [values](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-node-exporter) |
+| `grafana.*` | grafana-community/grafana | 15.5.0 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana) |
+| `loki.*` | grafana-community/loki | 22.6.0 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
+| `tempo.*` | grafana-community/tempo | 3.2.2 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/tempo) |
+| `mimir-distributed.*` | grafana/mimir-distributed | 6.2.3 | [values](https://github.com/grafana/mimir/tree/main/operations/helm/charts/mimir-distributed) |
+| `promtail.*` | grafana/promtail | 6.17.1 | [values](https://github.com/grafana/helm-charts/tree/main/charts/promtail) |
+| `kube-state-metrics.*` | prometheus-community/kube-state-metrics | 9.2.0 | [values](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-state-metrics) |
+| `prometheus-node-exporter.*` | prometheus-community/prometheus-node-exporter | 6.0.1 | [values](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-node-exporter) |
 | `mimir.*` | *this chart* | — | monolithic mode, below |
 
 ## `mimir` — monolithic Mimir
@@ -29,7 +29,7 @@ Rendered by this chart, not a subchart. Ignored entirely when
 |---|---|---|
 | `mimir.enabled` | `true` | Render the single-binary StatefulSet. |
 | `mimir.image.repository` | `grafana/mimir` | Image. |
-| `mimir.image.tag` | `3.0.1` | Kept in lockstep with the `mimir-distributed` appVersion so both modes run the same release. |
+| `mimir.image.tag` | `3.2.7` | Kept in lockstep with the `mimir-distributed` appVersion so both modes run the same release. |
 | `mimir.retention` | `30d` | Compactor block retention. Unset would mean keep-forever and unbounded disk growth. |
 | `mimir.persistence.size` | `20Gi` | The single data PVC. |
 | `mimir.resources` | `{}` | Container resources. |
@@ -91,7 +91,7 @@ See [OpenTelemetry collector wiring](/otel-collector/).
 
 | Value | Default | Purpose |
 |---|---|---|
-| `promtail.enabled` | `true` | Deploy Promtail to ship container logs to Loki. `false` removes Promtail, its role and binding, and the logs receivers pin in the [collector override](/otel-collector/#the-rendered-override). Turn it off only once NIC's collector ships container logs: otherwise no container logs reach Loki. Must be a bool: unset or any other value, including the string `"false"`, counts as `true`. Ignored from 0.4.0, which removes Promtail. |
+| `promtail.enabled` | `true` | Deploy Promtail to ship container logs to Loki. `false` removes Promtail, its role and binding, and the logs receivers pin in the [collector override](/otel-collector/#the-rendered-override). Turn it off only once NIC's collector ships container logs: otherwise no container logs reach Loki. Must be a bool: unset or any other value, including the string `"false"`, counts as `true`. Ignored from 0.5.0, which removes Promtail. |
 
 ## Values this chart sets on subcharts
 
@@ -115,7 +115,7 @@ These are chart defaults you may want to know about before overriding them.
 | `grafana.sidecar.dashboards.folderAnnotation` | `grafana_folder` | Honors the folder annotation; required with `foldersFromFilesStructure`. |
 | `grafana.sidecar.dashboards.provider.foldersFromFilesStructure` | `true` | Without it every dashboard lands in General. |
 | `grafana.service.type` | `ClusterIP` | Routing is the `NebariApp`'s job. |
-| `grafana.image.tag` | `12.4.17` | Newer than the subchart's default, which no longer gets security fixes. |
+| `grafana.image.tag` | `{{ .Chart.AppVersion }}` (13.4.0) | The subchart's appVersion without the `-distroless` suffix of its default: the admin password hook needs a shell. A newer tag is allowed, an older one fails the chart tests. |
 | `grafana.envFromConfigMaps` | `grafana-oauth-config` (optional) | Injects the OAuth environment when Keycloak is configured. |
 
 #### Grafana admin password
@@ -170,12 +170,16 @@ five minutes.
 
 ### Loki
 
-SingleBinary mode, one replica, `auth_enabled: false`, replication factor 1, TSDB schema
+Monolithic (single-binary) mode, one replica, `auth_enabled: false`, replication factor 1, TSDB schema
 v13 on filesystem storage, 10Gi PVC. The read, write, backend, gateway, chunks-cache, and
 results-cache components are all disabled — they belong to the scalable deployment modes.
 
+`loki.loki.extraMemberlistConfig.abort_if_cluster_join_fails` is `false`. The subchart sets it
+to `true`, which stops a Loki that is not Ready within about four minutes, and one replica has
+no ring to join.
+
 `loki.sidecar.rules.enabled` is `false`. That sidecar loads Loki alerting rules from labeled
-ConfigMaps and Secrets, and needs read access to every Secret in the cluster to do it.
+ConfigMaps and Secrets, and needs read access to Secrets to do it.
 
 ### Tempo
 

@@ -7,7 +7,7 @@ A Helm chart for deploying the Grafana LGTM observability stack on Kubernetes wi
 | Component | Purpose | Default Mode |
 |-----------|---------|-------------|
 | **Grafana** | Dashboards & visualization | Single replica |
-| **Loki** | Log aggregation | SingleBinary |
+| **Loki** | Log aggregation | Monolithic (single-binary) |
 | **Tempo** | Distributed tracing | Single replica |
 | **Mimir** | Metrics (Prometheus-compatible) | Monolithic (single-binary) |
 
@@ -92,9 +92,9 @@ All values under subchart keys pass through to the upstream charts:
 
 | Key | Chart | Docs |
 |-----|-------|------|
-| `grafana.*` | grafana | [values](https://github.com/grafana/helm-charts/tree/main/charts/grafana) |
-| `loki.*` | loki | [values](https://github.com/grafana/helm-charts/tree/main/charts/loki) |
-| `tempo.*` | tempo | [values](https://github.com/grafana/helm-charts/tree/main/charts/tempo) |
+| `grafana.*` | grafana | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana) |
+| `loki.*` | loki | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
+| `tempo.*` | tempo | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/tempo) |
 | `mimir.*` | (this chart) | Monolithic Mimir — see [`chart/values.yaml`](chart/values.yaml) |
 | `mimir-distributed.*` | mimir-distributed | [values](https://github.com/grafana/helm-charts/tree/main/charts/mimir-distributed) |
 

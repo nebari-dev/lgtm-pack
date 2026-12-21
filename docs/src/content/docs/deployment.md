@@ -32,7 +32,7 @@ spec:
   source:
     chart: nebari-lgtm-pack
     repoURL: https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
-    targetRevision: 0.3.2
+    targetRevision: 0.4.0
     helm:
       releaseName: lgtm-pack
       values: |
@@ -218,3 +218,60 @@ Otherwise this chart adds its own role, including any `grafana.rbac.extraCluster
 
 If you use `grafana.rbac.useExistingRole` or `grafana.rbac.useExistingClusterRole`, set
 `grafana.rbac.create: true`. Otherwise this chart's role replaces yours.
+
+### Upgrading from 0.3.2 or earlier
+
+This release moves Grafana to Grafana 13, Tempo to Tempo 3 and Loki to Loki 3.7, and takes the
+Grafana, Loki and Tempo subcharts from the `grafana-community` repository, where they are
+maintained now. Replace `lgtm-pack` and `monitoring` below with your release and namespace.
+
+Before you upgrade:
+
+- Flush Tempo. Tempo 3 does not read the write-ahead log Tempo 2.9 leaves behind, so traces
+  Tempo has not yet written to storage are lost. Tempo writes them when asked:
+
+  ```bash
+  kubectl -n monitoring port-forward statefulset/lgtm-pack-tempo 3200 &
+  curl -X POST http://localhost:3200/flush
+  ```
+
+  Wait a minute, then upgrade. Traces sent between the flush and the upgrade are not kept.
+  There is no way back from Tempo 3 to Tempo 2.
+- Back up Grafana's database if Grafana uses persistent storage
+  (`grafana.persistence.enabled`). Grafana 13 moves dashboards and folders to a new storage
+  on first start, and Grafana 12 cannot read the result. Without persistent storage there is
+  nothing to keep.
+
+When you upgrade with Helm, do not use `--reuse-values`. It keeps the old chart's image pins,
+so Grafana stays on 12.4.17 and the monolithic Mimir on 3.0.1. Pass your values file, or use
+`--reset-then-reuse-values`.
+
+Things that change on their own:
+
+- The Loki StatefulSet now keeps its volume when the StatefulSet is deleted or scaled down.
+  To delete it with the StatefulSet as before, set
+  `loki.singleBinary.persistence.enableStatefulSetAutoDeletePVC: true`.
+- In Loki 3.7, a label parsed from a log line no longer replaces structured metadata of the
+  same name, so some queries can return different results.
+- Some objects are renamed, which matters only to tooling that names them: `loki-canary`,
+  `loki-headless` and `loki-runtime` now start with the release name.
+- Tempo no longer listens for OpenCensus: Tempo 3 removed that receiver, and the Tempo
+  Service and pod no longer have port 55678. A sender still using it gets connection
+  refused; send OTLP to port 4317 or 4318 instead.
+- prometheus-node-exporter now skips some filesystems by default, so the node dashboards'
+  filesystem series can change. Its arguments are
+  `--collector.filesystem.mount-points-exclude=^/(dev|proc|sys|run/containerd/.+|var/lib/docker/.+|var/lib/kubelet/.+)($|/)`
+  and
+  `--collector.filesystem.fs-types-exclude=^(autofs|binfmt_misc|bpf|cgroup2?|configfs|debugfs|devpts|devtmpfs|fusectl|hugetlbfs|iso9660|mqueue|nsfs|overlay|proc|procfs|pstore|rpc_pipefs|securityfs|selinuxfs|squashfs|sysfs|tracefs|erofs)$`.
+  To change them, set `prometheus-node-exporter.defaultArgs`.
+- With `mimir-distributed.enabled`, the Mimir subchart now asks for Kubernetes 1.32 or newer.
+  Helm still installs it on older versions, but Grafana Labs does not test it there.
+
+Afterwards, check that every pod is Ready and that Tempo still answers for a trace you sent
+before the upgrade:
+
+```bash
+kubectl -n monitoring get pods
+kubectl -n monitoring port-forward statefulset/lgtm-pack-tempo 3200 &
+curl http://localhost:3200/api/v2/traces/<trace-id>
+```

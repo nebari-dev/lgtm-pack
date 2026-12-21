@@ -34,7 +34,7 @@ Grafana arrives with its datasources already wired to the three backends, so the
 - **Grafana** with Loki, Tempo, and Mimir provisioned as datasources by `uid`
   (`loki`, `tempo`, `mimir`), plus four upstream Kubernetes dashboards and a Nebari
   Gateway Traffic dashboard.
-- **Loki** in SingleBinary mode with filesystem storage, fed by a **Promtail** DaemonSet
+- **Loki** in Monolithic (single-binary) mode with filesystem storage, fed by a **Promtail** DaemonSet
   that scrapes container logs off every node.
 - **Tempo** with OTLP receivers on gRPC `:4317` and HTTP `:4318`.
 - **Mimir**, monolithic by default (single-binary StatefulSet, one PVC, 30-day retention)
