@@ -89,6 +89,17 @@ Merge order: lgtm-pack#S1 (release 0.3.2) and NIC#S2 in parallel -> NIC#S3 -> NI
 | pin on k3d | Task 2 Steps 2-5 | marker once with Promtail on (Promtail labels); after `promtail.enabled=false`, a second marker once under `k8s_namespace_name` |
 | docs | `make docs-build && make docs-check-links` | build succeeds, no broken links |
 
+**Validation evidence (2026-12-18, uncommitted working tree on `feat/promtail-switch`, kind in place of k3d):**
+| Step | Result |
+|---|---|
+| render | `All rendering assertions passed.` (both Mimir modes, plus the new OFF/NULL/STR cases) |
+| lint | `1 chart(s) linted, 0 chart(s) failed`, both modes |
+| 0.3.1 diff (journey 8) | one hunk: `858a859 >           receivers: [otlp]` (version set to 0.3.1 in a copy before rendering; see Task 2 Step 1) |
+| pin on kind | collector live config `logs.receivers: [otlp, filelog]`, override merged. Promtail on: `sum(count_over_time({namespace="default"} \|= "$M" [10m]))` = 1 with Promtail labels (`namespace`, `pod`, `container`, `job`, `node_name`); `{k8s_namespace_name="default"}` empty. After `promtail.enabled=false`: `{k8s_namespace_name="default"} \|= "$M2"` = 1; `{namespace="default"}` empty |
+| docs | `make docs-build`: 11 pages built; `make docs-check-links`: `LINKS_OK` |
+
+**Checkpoint review:** fable-reviewer, base 6af7ef2, working tree. No blocking findings. C1 (minor): README step 3 and the `otelCollectorOverrides` comment in `values.yaml` still said the override sets only exporters; fixed with the one-clause exception. C2 (minor): `examples/argocd-application.yaml` (two lines) and `deployment.md:35` still pinned `targetRevision: 0.3.1`; bumped to 0.3.2, as the 0.3.1 release commit did. C3 (minor): the helper deviation's reason wrongly said `ne` fails on null; reworded to the string case. C4 (minor): slice uncommitted until the user answers the commit question. Reviewer independently reproduced journey 8 (one line, both Mimir modes), the helper and `condition:` agreeing for default, `false`, null, `"false"`, `0`, `"true"`, `Chart.lock` digest in sync, and no processors set. Undeclared deviations added to `## Deviations`.
+
 ### Task 1: `promtail.enabled` switch and the receivers pin
 **Rating:** complex
 
@@ -155,10 +166,11 @@ Run: `bash chart/tests/assert-rendering.sh`
 
 ```bash
 S=$(mktemp -d); git worktree add "$S/v031" nebari-lgtm-pack-0.3.1 && helm dependency build "$S/v031/chart"
-r() { helm template test "$1" --set nebariapp.enabled=false --set grafana.adminPassword=pinned-for-diff | sed -E 's/0\.3\.[12]/X/g' | grep -vE '^[[:space:]]*#'; }
-diff <(r "$S/v031/chart") <(r chart); git worktree remove "$S/v031"
+cp -r chart "$S/new" && sed -i 's/^version: 0.3.2/version: 0.3.1/' "$S/new/Chart.yaml"
+r() { helm template test "$1" --set nebariapp.enabled=false --set grafana.adminPassword=pinned-for-diff | grep -vE '^[[:space:]]*#'; }
+diff <(r "$S/v031/chart") <(r "$S/new"); git worktree remove "$S/v031"
 ```
-Expected: one hunk, `+          receivers: [otlp]`. Comment lines are filtered out: the template's header comment renders into the output, and Task 1 rewrites it.
+Expected: one hunk, `+          receivers: [otlp]`. Comment lines are filtered out: the template's header comment renders into the output, and Task 1 rewrites it. The version is set back to 0.3.1 in a copy before rendering, not replaced with `sed` afterwards: Mimir's `checksum/config` hashes a ConfigMap that carries the chart version label.
 
 - [ ] **Step 2: k3d with NIC's collector plus the preset.** `k3d cluster create pin --wait`; `kubectl create ns monitoring`; `helm install opentelemetry-collector opentelemetry-collector --repo https://open-telemetry.github.io/opentelemetry-helm-charts --version 0.143.0 -n monitoring -f <(git -C ../nebari-infrastructure-core show origin/main:pkg/argocd/templates/values/opentelemetry-collector/base.yaml) --set presets.logsCollection.enabled=true --set presets.logsCollection.storeCheckpoints=true`. (`storeCheckpoints` makes the chart run as uid 0, so `filelog` can read; without it the "once" result would mean nothing.)
 - [ ] **Step 3:** `helm install lgtm-pack chart -n default --set nebariapp.enabled=false --set grafana.envFromConfigMaps=null --set grafana.envValueFrom=null --timeout 10m`. Expected: collector pods Ready after the rollout hook; `kubectl -n monitoring logs ds/opentelemetry-collector-agent | grep -i error` empty.
@@ -629,3 +641,7 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 ## Deviations
 | Slice | Task | Spec or plan said | What was built | Reason | User approved |
 |---|---|---|---|---|---|
+| 1 | 1 | Templates read `promtail.enabled` with `ne .Values.promtail.enabled false` | Helper `nebari-lgtm-pack.promtail-enabled`: true unless the value is the bool `false`; both templates include it | Go templates' `ne` refuses to compare a string with a bool ("incompatible types for comparison"), so the literal expression broke rendering for `--set-string promtail.enabled=false` (a missing or null value renders fine). Global Constraints line 33, Task 1 Step 3 and the spec's wording still name the literal expression; this row supersedes them. Behavior is the one the spec and Review Focus 2 require; no contract change | yes (2026-12-21) |
+| 1 | 2 | Step 1: render both charts, then `sed -E 's/0\.3\.[12]/X/g'` the output | Plan command rewritten: copy the chart, set its version to 0.3.1, render, no `sed` | Mimir's `checksum/config` hashes a ConfigMap carrying the chart version label, so the `sed` left a second changed line; controller reproduced both diffs. Journey 8 already excepts version labels | yes (2026-12-21) |
+| 1 | 2 | Steps 2-5 on k3d | Run on kind (cluster `pin`, own kubeconfig) | k3d is not installed here; kind is. Same chart and collector checks | yes (2026-12-21) |
+| 1 | 1 | Task 1 Step 1 test block verbatim | One comment line added above the `STR_OUT` render saying Helm's non-bool warning is expected | Task review finding: the warning looked like a failure in test output | yes (2026-12-21) |
