@@ -54,7 +54,7 @@
 
 | # | Slice | Repos | PRs | Depends on | Journeys |
 |---|---|---|---|---|---|
-| 1 | lgtm-pack 0.3.2: `promtail.enabled` and the logs receivers pin | lgtm-pack | lgtm-pack#S1 | - | 8 |
+| 1 | lgtm-pack 0.3.2: `promtail.enabled` and the logs receivers pin | lgtm-pack | lgtm-pack#57 | - | 8 |
 | 2 | NIC expand: per-provider kubelet route, every provider still on proxy | NIC | NIC#S2 | - | 6 |
 | 3 | NIC: collector reads container logs | NIC | NIC#S3 | 1 | 10 |
 | 4 | NIC migrate: aws, azure, hetzner scrape kubelets directly | NIC | NIC#S4 | 2, 3 | 5, 6 |
@@ -75,7 +75,7 @@ Merge order: lgtm-pack#S1 (release 0.3.2) and NIC#S2 in parallel -> NIC#S3 -> NI
 ## Slice 1: lgtm-pack 0.3.2: `promtail.enabled` and the logs receivers pin
 **Goal:** Operators can turn Promtail off with one value, and while it is on, NIC's future `filelog` receiver cannot double-ship lines.
 **Repos / branches:** lgtm-pack: `feat/promtail-switch` (base: main; stacked on `feat/remove-promtail` if lgtm-pack#54 has not merged)
-**PRs:** lgtm-pack#S1 "Add promtail.enabled and pin the collector's logs receivers while Promtail runs" (links spec + plan)
+**PRs:** lgtm-pack#57 "Add promtail.enabled and pin the collector's logs receivers while Promtail runs" (links spec + plan)
 **Depends on:** -
 **Contracts touched:** Chart value `promtail.enabled`, Chart values `promtail.*` and `rbac.promtail.create`, and the Promtail objects they produce (expand), Content of `relay.yaml`: which pipeline keys the override sets
 **Docs updated:** lgtm-pack: docs/architecture/contracts.md (new: Chart value `promtail.enabled`; Content of `relay.yaml`: which pipeline keys the override sets; Loki label names on container logs; Loki OTLP push endpoint `http://<release>-loki.<namespace>:3100/otlp`), AGENTS.md (pointer), docs/architecture/patterns.md (On NIC's three pipelines (`logs`, `traces`, `metrics`) lgtm-pack's override sets only `exporters`, so NIC's receivers and processors survive (issue #30); a render test enforces it for those three. Pipelines the override defines itself are not covered by the rule; A subchart role that grants too much is turned off and replaced by a narrower template in this chart, switched by `rbac.<component>.create`; A default that an upgrade with `--reuse-values` would drop is guarded in the template, so the safe behavior holds when the key is missing. A subchart `condition:` already treats a missing key as enabled; No role the chart renders may grant Secrets, `nodes/proxy`, exec, token minting or a wildcard subresource; a render test enforces it; The chart acts on NIC's collector DaemonSet only from Helm hook Jobs, each with its own ServiceAccount and a Role that names that one DaemonSet), docs/src/content/docs/configuration.md, docs/src/content/docs/otel-collector.md
@@ -195,6 +195,16 @@ Expected: one hunk, `+          receivers: [otlp]`. Comment lines are filtered o
 | unchanged output | Task 5 Step 5 command | no diff between `origin/main`'s `base.yaml` and the render with `KubeletDirectScrape=false` |
 | #687 | `gh pr list -R nebari-dev/nebari-infrastructure-core --search 687 --state open` | no open PR rewriting the scrape jobs; if one exists, stop and ask (Q21) |
 
+**Validation evidence (2026-12-21, uncommitted working tree on NIC `feat/collector-kubelet-route` from `86c517f3`):**
+| Step | Result |
+|---|---|
+| unit | `go test ./pkg/argocd/... ./pkg/providers/... -count=1`: every package `ok` |
+| checks | `make check`: exit 0, `All checks passed successfully` (lint 0 issues) |
+| unchanged output | `diff` of `origin/main`'s `base.yaml` against `NIC_DUMP_OTEL=1` proxy render: 47 changed lines, 0 of them outside comment or blank lines |
+| #687 | `gh pr list ... --search 687 --state open`: 0 PRs. A local, unpushed #687 worktree edits the same file (pods job, tolerations); reported to the user, not touched |
+
+**Checkpoint review:** fable-reviewer, base `86c517f3`, working tree. No blocking findings. C1 (minor): the template comment named local, gcp and existing as the proxy-route providers while all six are on proxy until Slice 4; reworded to "every provider that leaves KubeletDirectScrape unset", pointing at contracts.md. C2 (minor): ADR-0026 called this the first provider-dependent values file, but `keycloak/base.yaml` already substitutes `KeycloakBasePath`; reworded. C3 (minor): open NIC PRs #831 and #795 edit the same `base.yaml`; controller read both diffs: comments and image pins only, no rules or jobs, so at most a textual conflict. C4 (minor): no NIC test pins that chart 0.143.0 injects `K8S_NODE_IP` (it does when `kubernetesAttributes` is on in daemonset mode); carried to Slice 4 as a note. Reviewer reran the unchanged-output diff and rendered the direct route through chart 0.143.0: `nodes/metrics` and no `nodes/proxy`, no Secrets rule, `K8S_NODE_IP` from `status.hostIP`. After the C1 and C2 edits: `go test ./pkg/argocd/` ok, unchanged-output diff still 0 non-comment lines.
+
 ### Task 3: Read the collector's `base.yaml` only after rendering it
 **Rating:** routine
 
@@ -247,7 +257,7 @@ Builder decisions (spec "Left to the builder"), made here: keep `role: node` dis
 - [ ] **Step 2:** `go test ./pkg/argocd/ -run TestOtelCollectorBase_KubeletRoute`: direct cases FAIL.
 - [ ] **Step 3:** Wrap the rules and the two jobs' differing relabel steps in `{{- if .KubeletDirectScrape }} ... {{- else }} ... {{- end }}`. Keep the `$$` escapes. Rewrite the comments: why direct (drops `nodes/proxy`, which allows exec in any container), why proxy stays for `local`, `gcp`, `existing`.
 - [ ] **Step 4:** Test passes; `go test ./pkg/argocd/...` passes.
-- [ ] **Step 5: Unchanged output.** `diff <(git show origin/main:pkg/argocd/templates/values/opentelemetry-collector/base.yaml) <(go test ./pkg/argocd/ -run TestOtelCollectorBase_DumpProxy -v | sed -n '/^---BEGIN/,/^---END/p' | sed '1d;$d')`, where `TestOtelCollectorBase_DumpProxy` is a test that `t.Log`s the proxy render between `---BEGIN`/`---END` markers only when `NIC_DUMP_OTEL=1`, so it stays quiet in CI. Expected: comment lines only. The dump test stays; Task 7 uses it.
+- [ ] **Step 5: Unchanged output.** `diff <(git show origin/main:pkg/argocd/templates/values/opentelemetry-collector/base.yaml) <(NIC_DUMP_OTEL=1 go test ./pkg/argocd/ -run TestOtelCollectorBase_DumpProxy -count=1 -v | sed -n '/^---BEGIN/,/^---END/p' | sed '1d;$d')`, where `TestOtelCollectorBase_DumpProxy` is a test that `t.Log`s the proxy render between `---BEGIN`/`---END` markers only when `NIC_DUMP_OTEL=1`, so it stays quiet in CI. Expected: comment lines only. The dump test stays; Task 7 uses it.
 - [ ] **Step 6: Docs.** Bootstrap `docs/architecture/contracts.md` per registries.md for the four contracts in Docs updated (Owner NIC; consumers named as in the spec's table; Since 2026-12-18). ADR-0021 records the promoted pattern (Status Accepted, citing `StorageClass`, `LonghornEnabled`, `KubeletDirectScrape`). Add the pointer to `AGENTS.md`.
 - [ ] **Step 7: Commit:** `git commit -m "Render a direct kubelet scrape route when the provider supports it"`
 
@@ -323,6 +333,8 @@ Builder decisions (spec "Left to the builder"), made here: keep `role: node` dis
 | verify Azure, Hetzner | `gh workflow run deployment-tests.yml -R nebari-dev/nebari-infrastructure-core --ref feat/collector-direct-scrape -f provider=azure` and `-f provider=hetzner` | both runs green, including `test_telemetry.py` |
 | overlays | Task 11 Step 2 | each route overlay yields the other route's rules and jobs |
 | journeys lib | `make test-journeys-lib` | pass |
+
+**Note from the Slice 2 checkpoint:** the direct route depends on chart 0.143.0 injecting `K8S_NODE_IP` (only when `presets.kubernetesAttributes` is on in daemonset mode). No unit test pins that; `test_collector_scrapes_kubelet_metrics` is the check on a live cluster, and any collector chart bump must re-check it.
 
 ### Task 9: Verify the direct route before switching any provider
 **Rating:** complex
@@ -645,3 +657,8 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 | 1 | 2 | Step 1: render both charts, then `sed -E 's/0\.3\.[12]/X/g'` the output | Plan command rewritten: copy the chart, set its version to 0.3.1, render, no `sed` | Mimir's `checksum/config` hashes a ConfigMap carrying the chart version label, so the `sed` left a second changed line; controller reproduced both diffs. Journey 8 already excepts version labels | yes (2026-12-21) |
 | 1 | 2 | Steps 2-5 on k3d | Run on kind (cluster `pin`, own kubeconfig) | k3d is not installed here; kind is. Same chart and collector checks | yes (2026-12-21) |
 | 1 | 1 | Task 1 Step 1 test block verbatim | One comment line added above the `STR_OUT` render saying Helm's non-bool warning is expected | Task review finding: the warning looked like a failure in test output | yes (2026-12-21) |
+| 2 | 5 | NIC ADR `docs/adr/0021-provider-differences-reach-templates-as-infrasettings.md` | `docs/adr/0026-provider-differences-reach-templates-as-infrasettings.md` | Open NIC PRs #749, #764, #781, #805 and #811 already hold ADR numbers 0021 to 0025; 0026 is the next free number. Same content and status; the plan's other "ADR-0021" mentions mean this ADR | yes (2026-12-21) |
+| 2 | 5 | Step 5: `go test ... -run TestOtelCollectorBase_DumpProxy -v` | `NIC_DUMP_OTEL=1 go test ... -count=1 -v` (plan command corrected) | Without the variable the dump test skips, so the diff compared `main`'s file against empty input | yes (2026-12-21) |
+| 2 | 5 | Step 5: the dump test `t.Log`s the proxy render | Prints it to stdout with `fmt.Print` | `t.Log` prefixes every line, which would make the diff against `main`'s file meaningless; reason stated in the test's doc comment | yes (2026-12-21) |
+| 2 | 5 | Step 6: add a pointer line to `AGENTS.md` | Pointer line added, and the existing "Cluster-shaped capabilities flow through `InfraSettings`" bullet also lists `LonghornEnabled`, `KubeletDirectScrape` and links ADR-0026 | Task review finding: AGENTS.md already stated the promoted pattern, so the ADR is linked from the rule rather than duplicated | yes (2026-12-21) |
+| 2 | 3-5 | One commit per task | Committed at the slice checkpoint, per the user's rule to ask before every commit | Same ruling as Slice 1 | yes (2026-12-21) |
