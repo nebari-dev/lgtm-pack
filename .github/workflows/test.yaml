@@ -7,6 +7,30 @@ on:
     branches: [main]
 
 jobs:
+  # The audit collector's rendered config, in its pinned image, against the
+  # audit event format's test events, a Loki stand-in and the audit Loki's
+  # image and config. Needs Docker, which GitHub's Ubuntu runners have.
+  audit-collector:
+    name: audit collector
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+
+      - name: Check the format's test events are the copy recorded in the README
+        run: bash chart/tests/audit-collector.sh --copy-only
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+      - name: Update Helm dependencies
+        run: helm dependency update chart
+
+      - name: Run the audit collector against the format's test events
+        run: bash chart/tests/audit-collector.sh
+
   test:
     name: test (${{ matrix.mimir-mode }} mimir)
     runs-on: ubuntu-latest

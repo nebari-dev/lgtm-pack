@@ -226,6 +226,9 @@ Loki. Call only with the audit Loki on.
 {{- if $audit.Values.singleBinary.persistence.enableStatefulSetAutoDeletePVC }}
 {{- fail "lokiAudit.singleBinary.persistence.enableStatefulSetAutoDeletePVC must be false: with it, turning audit off, uninstalling or scaling to 0 deletes the audit Loki's volume and every event on it" }}
 {{- end }}
+{{- if not $audit.Values.singleBinary.initContainers }}
+{{- fail "lokiAudit.singleBinary.initContainers must not be empty: the audit Loki waits in an init container before it listens, so that its NetworkPolicy applies first" }}
+{{- end }}
 {{- /* The Loki chart renders the same single binary for both names: SingleBinary is the old name of Monolithic. */}}
 {{- if not (has $audit.Values.deploymentMode (list "Monolithic" "SingleBinary")) }}
 {{- fail (printf "lokiAudit.deploymentMode must be Monolithic (or its old name SingleBinary), got %q: the audit Loki's NetworkPolicy admits traffic only to single-binary pods" $audit.Values.deploymentMode) }}
@@ -238,4 +241,308 @@ Loki. Call only with the audit Loki on.
 {{- if or (eq $auditName (include "loki.fullname" $shared)) (eq (include "loki.name" $audit) (include "loki.name" $shared)) }}
 {{- fail (printf "the audit Loki and the shared Loki would both be named %q: choose a release name that does not contain %q, or set lokiAudit.fullnameOverride" $auditName (include "loki.name" $audit)) }}
 {{- end }}
+{{- include "nebari-lgtm-pack.audit.validateSources" . }}
+{{- end }}
+
+{{/*
+Refuse an audit.sources list the collector cannot serve safely: app is a
+constant of the port, so two sources on one port, or one name twice, would
+let one application write under another's name. Call only with audit on.
+*/}}
+{{- define "nebari-lgtm-pack.audit.validateSources" -}}
+{{- $dnsLabel := "^[a-z0-9]([-a-z0-9]{0,61}[a-z0-9])?$" -}}
+{{- $reserved := list "8888" "13133" -}}
+{{- $apps := dict -}}
+{{- $ports := dict -}}
+{{- if not (kindIs "slice" (.Values.audit.sources | default list)) }}
+{{- fail (printf "audit.sources must be a list of {namespace, app, format, port}, got %s" (kindOf .Values.audit.sources)) }}
+{{- end }}
+{{- range $s := (.Values.audit.sources | default list) }}
+{{- $app := toString $s.app }}
+{{- if not (regexMatch $dnsLabel $app) }}
+{{- fail (printf "audit.sources: app %q is not a DNS label (lowercase letters, digits and '-', at most 63): it names the source's receiver, pipelines and stream" $app) }}
+{{- end }}
+{{- if hasKey $apps $app }}
+{{- fail (printf "audit.sources: app %q is listed twice: each application needs one entry, with one port" $app) }}
+{{- end }}
+{{- $_ := set $apps $app true }}
+{{- if not (regexMatch $dnsLabel (toString $s.namespace)) }}
+{{- fail (printf "audit.sources: namespace %q of app %q is not a DNS label" (toString $s.namespace) $app) }}
+{{- end }}
+{{- if ne (toString $s.format) "v1" }}
+{{- fail (printf "audit.sources: format %q of app %q is not supported yet: this version of the chart takes only format v1, events sent over OTLP" (toString $s.format) $app) }}
+{{- end }}
+{{- $port := toString $s.port }}
+{{- if or (not (or (kindIs "int64" $s.port) (kindIs "float64" $s.port) (kindIs "int" $s.port))) (not (regexMatch "^[0-9]+$" $port)) (lt (atoi $port) 1024) (gt (atoi $port) 65535) (has $port $reserved) }}
+{{- fail (printf "audit.sources: port %s of app %q must be a whole number from 1024 to 65535, other than the collector's own 8888 (metrics) and 13133 (health)" $port $app) }}
+{{- end }}
+{{- if hasKey $ports $port }}
+{{- fail (printf "audit.sources: port %s is used by both %q and %q: app is a constant of the port, so each source needs its own" $port (get $ports $port) $app) }}
+{{- end }}
+{{- $_ := set $ports $port $app }}
+{{- end }}
+{{- if and .Values.audit.sources (not .Values.audit.collector) }}
+{{- fail "audit.collector has no values, as after `helm upgrade --reuse-values` from a release without it: the audit collector would have no image and would not wait before it listens. Use --reset-then-reuse-values or pass your values file instead." }}
+{{- end }}
+{{- if and .Values.audit.sources .Values.audit.collector (not .Values.audit.collector.initContainers) }}
+{{- fail "audit.collector.initContainers must not be empty: the audit collector waits in an init container before it listens, so that its NetworkPolicy applies first" }}
+{{- end }}
+{{- end }}
+
+{{/*
+The collector's labels. The audit Loki's NetworkPolicy admits pods with
+app.kubernetes.io/name audit-collector and this release's instance
+(audit.lokiAccess.collector).
+*/}}
+{{- define "nebari-lgtm-pack.audit.collector.selectorLabels" -}}
+app.kubernetes.io/name: audit-collector
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "nebari-lgtm-pack.audit.collector.labels" -}}
+helm.sh/chart: {{ include "nebari-lgtm-pack.chart" . }}
+{{ include "nebari-lgtm-pack.audit.collector.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "nebari-lgtm-pack.audit.collector.fullname" -}}
+{{- printf "%s-audit-collector" .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+The OTLP attributes of audit event format v1, in the format's field order
+(time is the record's timestamp). Anything else a source sends is dropped.
+*/}}
+{{- define "nebari-lgtm-pack.audit.v1.attributes" -}}
+- audit.audit_version
+- audit.id
+- audit.action
+- audit.result
+- audit.outcome
+- audit.operation
+- audit.count
+- audit.bytes
+- audit.actor.kind
+- audit.actor.component
+- audit.actor.subject
+- audit.via.kind
+- audit.via.token_id
+- audit.object.kind
+- audit.object.id
+- audit.object.owner_subject
+- audit.source_ip
+{{- end }}
+
+{{/*
+The optional text fields of format v1. An empty one counts as absent.
+*/}}
+{{- define "nebari-lgtm-pack.audit.v1.optionalText" -}}
+- audit.outcome
+- audit.operation
+- audit.actor.component
+- audit.actor.subject
+- audit.via.token_id
+- audit.object.id
+- audit.object.owner_subject
+- audit.source_ip
+{{- end }}
+
+{{/*
+The rules of audit event format v1, by the format's rule names and in the
+format's order: an event that breaks several is recorded under the first.
+Written once and used by every v1 source. A condition is true when the event
+breaks the rule; a value of the wrong type breaks its field's rule.
+*/}}
+{{- define "nebari-lgtm-pack.audit.v1.rules" -}}
+- rule: audit_version.value
+  condition: 'not IsInt(log.attributes["audit.audit_version"]) or log.attributes["audit.audit_version"] != 1'
+- rule: id.pattern
+  condition: 'log.attributes["audit.id"] == nil or not IsString(log.attributes["audit.id"]) or not IsMatch(log.attributes["audit.id"], "^[A-Za-z0-9._:/-]{1,128}$")'
+- rule: time.required
+  condition: 'log.time_unix_nano == 0'
+- rule: action.pattern
+  condition: 'log.attributes["audit.action"] == nil or not IsString(log.attributes["audit.action"]) or not IsMatch(log.attributes["audit.action"], "^[a-z0-9_.]{1,64}$")'
+- rule: result.value
+  condition: 'log.attributes["audit.result"] == nil or not IsString(log.attributes["audit.result"]) or not IsMatch(log.attributes["audit.result"], "^(allowed|refused)$")'
+- rule: outcome.pattern
+  condition: 'log.attributes["audit.outcome"] != nil and (not IsString(log.attributes["audit.outcome"]) or not IsMatch(log.attributes["audit.outcome"], "^[a-z0-9_.]{1,64}$"))'
+- rule: operation.pattern
+  condition: 'log.attributes["audit.operation"] != nil and (not IsString(log.attributes["audit.operation"]) or not IsMatch(log.attributes["audit.operation"], "^[A-Za-z0-9_.-]{1,128}$"))'
+- rule: count.range
+  condition: 'log.attributes["audit.count"] != nil and (not IsInt(log.attributes["audit.count"]) or log.attributes["audit.count"] < 0)'
+- rule: bytes.range
+  condition: 'log.attributes["audit.bytes"] != nil and (not IsInt(log.attributes["audit.bytes"]) or log.attributes["audit.bytes"] < 0)'
+- rule: actor.kind.value
+  condition: 'log.attributes["audit.actor.kind"] == nil or not IsString(log.attributes["audit.actor.kind"]) or not IsMatch(log.attributes["audit.actor.kind"], "^(person|system|app)$")'
+- rule: actor.component.system_only
+  condition: 'log.attributes["audit.actor.component"] != nil and log.attributes["audit.actor.kind"] != "system"'
+- rule: actor.component.pattern
+  condition: 'log.attributes["audit.actor.component"] != nil and (not IsString(log.attributes["audit.actor.component"]) or not IsMatch(log.attributes["audit.actor.component"], "^[a-z0-9_.]{1,64}$"))'
+- rule: actor.subject.pattern
+  condition: 'log.attributes["audit.actor.subject"] != nil and (not IsString(log.attributes["audit.actor.subject"]) or not IsMatch(log.attributes["audit.actor.subject"], "^[A-Za-z0-9._:/-]{1,128}$"))'
+- rule: via.kind.value
+  condition: 'log.attributes["audit.via.kind"] == nil or not IsString(log.attributes["audit.via.kind"]) or not IsMatch(log.attributes["audit.via.kind"], "^(session|token|system|trusted)$")'
+- rule: via.token_id.pattern
+  condition: 'log.attributes["audit.via.token_id"] != nil and (not IsString(log.attributes["audit.via.token_id"]) or not IsMatch(log.attributes["audit.via.token_id"], "^[A-Za-z0-9._:/-]{1,128}$"))'
+- rule: object.kind.pattern
+  condition: 'log.attributes["audit.object.kind"] == nil or not IsString(log.attributes["audit.object.kind"]) or not IsMatch(log.attributes["audit.object.kind"], "^[a-z0-9_.]{1,64}$")'
+- rule: object.id.pattern
+  condition: 'log.attributes["audit.object.id"] != nil and (not IsString(log.attributes["audit.object.id"]) or not IsMatch(log.attributes["audit.object.id"], "^[A-Za-z0-9._:/-]{1,128}$"))'
+- rule: object.owner_subject.pattern
+  condition: 'log.attributes["audit.object.owner_subject"] != nil and (not IsString(log.attributes["audit.object.owner_subject"]) or not IsMatch(log.attributes["audit.object.owner_subject"], "^[A-Za-z0-9._:/-]{1,128}$"))'
+- rule: source_ip.address
+  condition: 'log.attributes["audit.source_ip"] != nil and (not IsString(log.attributes["audit.source_ip"]) or not IsInCIDR(log.attributes["audit.source_ip"], ["0.0.0.0/0", "::/0"]))'
+{{- end }}
+
+{{/*
+The audit collector's config. Per v1 source <app>: the receiver otlp/<app> on
+its port feeds logs/<app>, whose transform keeps only the format's attributes
+and sets app to the constant <app>; routing/<app> sends an event that breaks a
+rule to logs/<app>.<rule>, whose debug exporter logs and counts it with no
+field value, and the rest to logs/<app>.store, which writes the body and sends
+it to the audit Loki. Nothing batches, queues or retries, so a sender gets the
+audit Loki's own answer. The collector's own log is not sampled: by default
+it keeps the first 10 lines with one message in 10 s, and every reject is a
+line with the same message, so most would go unlogged. Call only with audit
+on and a source listed.
+*/}}
+{{- define "nebari-lgtm-pack.audit.collector.config" -}}
+{{- $attributes := include "nebari-lgtm-pack.audit.v1.attributes" . | fromYamlArray -}}
+{{- $rules := include "nebari-lgtm-pack.audit.v1.rules" . | fromYamlArray -}}
+{{- $keep := list -}}
+{{- $hashed := list "resource.attributes[\"app\"]" "log.time_unix_nano" -}}
+{{- range $attributes }}
+{{- $keep = append $keep (printf "%q" .) -}}
+{{- $hashed = append $hashed (printf "log.attributes[%q]" .) -}}
+{{- end -}}
+{{- /*
+One value per attribute. OTLP lets a sender give an attribute twice, and the
+collector keeps both, but reads only the first: a rule would check one value
+while the audit Loki stored the other, outside the body's hash. Each
+attribute is taken out once; if it is still there, the two values become a
+list, which breaks the field's own rule, as a list does. The attributes are
+then written back from these single values, and only those the event has:
+without the where, set writes an attribute with no value for each field the
+event left out. An optional text field that is
+empty counts as absent, as the format says, so it is removed before the rules
+and the body's hash, which then match those of the event without it.
+*/ -}}
+{{- $single := list -}}
+{{- range $attributes }}
+{{- $single = append $single (printf "set(log.cache[%q], log.attributes[%q]) where log.attributes[%q] != nil" . . .) -}}
+{{- $single = append $single (printf "delete_key(log.attributes, %q)" .) -}}
+{{- $single = append $single (printf "set(log.cache[%q], [log.cache[%q], log.attributes[%q]]) where log.attributes[%q] != nil" . . . .) -}}
+{{- end -}}
+{{- $single = append $single "keep_keys(log.attributes, [])" -}}
+{{- range $attributes }}
+{{- $single = append $single (printf "set(log.attributes[%q], log.cache[%q]) where log.cache[%q] != nil" . . .) -}}
+{{- end -}}
+{{- range (include "nebari-lgtm-pack.audit.v1.optionalText" . | fromYamlArray) }}
+{{- $single = append $single (printf "delete_key(log.attributes, %q) where log.attributes[%q] == \"\"" . .) -}}
+{{- end -}}
+{{- $receivers := dict -}}
+{{- $processors := dict -}}
+{{- $connectors := dict -}}
+{{- $exporters := dict -}}
+{{- $pipelines := dict -}}
+{{- $noQueue := dict "enabled" false -}}
+{{- $_ := set $processors "transform/body" (dict
+  "error_mode" "propagate"
+  "log_statements" (list (dict "context" "log" "statements" (list
+    (printf "set(log.body, Concat([log.attributes[\"audit.id\"], SHA256(Concat([%s], \"|\"))], \" \"))" (join ", " $hashed))
+  )))
+) -}}
+{{- $_ := set $exporters "otlp_http/audit-loki" (dict
+  "logs_endpoint" (printf "%s/otlp/v1/logs" (include "nebari-lgtm-pack.audit.lokiURL" .))
+  "compression" "none"
+  "timeout" "10s"
+  "sending_queue" $noQueue
+  "retry_on_failure" (dict "enabled" false)
+) -}}
+{{- range $s := .Values.audit.sources }}
+{{- $app := $s.app }}
+{{- $_ := set $receivers (printf "otlp/%s" $app) (dict "protocols" (dict "http" (dict "endpoint" (printf "0.0.0.0:%d" (int $s.port))))) -}}
+{{- $_ := set $processors (printf "transform/%s" $app) (dict
+  "error_mode" "propagate"
+  "log_statements" (list
+    (dict "context" "log" "statements" (concat
+      (list (printf "keep_keys(log.attributes, [%s])" (join ", " $keep)))
+      $single
+      (list
+      "set(log.trace_id, TraceID(0x00000000000000000000000000000000))"
+      "set(log.span_id, SpanID(0x0000000000000000))"
+      "set(log.flags, 0)"
+      "set(log.observed_time_unix_nano, 0)"
+      "set(log.severity_text, \"\")"
+      "set(log.severity_number, 0)"
+      "set(log.dropped_attributes_count, 0)"
+    )))
+    (dict "context" "resource" "statements" (list
+      "keep_keys(resource.attributes, [])"
+      (printf "set(resource.attributes[\"app\"], %q)" $app)
+    ))
+    (dict "context" "scope" "statements" (list
+      "set(scope.name, \"\")"
+      "set(scope.version, \"\")"
+      "keep_keys(scope.attributes, [])"
+      "set(scope.dropped_attributes_count, 0)"
+    ))
+  )
+) -}}
+{{- $table := list -}}
+{{- range $rules }}
+{{- $rejects := printf "logs/%s.%s" $app .rule -}}
+{{- $table = append $table (dict "context" "log" "condition" .condition "pipelines" (list $rejects)) -}}
+{{- $_ := set $exporters (printf "debug/%s.%s" $app .rule) (dict "verbosity" "basic" "sampling_initial" 1000000 "sending_queue" $noQueue) -}}
+{{- $_ := set $pipelines $rejects (dict "receivers" (list (printf "routing/%s" $app)) "exporters" (list (printf "debug/%s.%s" $app .rule))) -}}
+{{- end }}
+{{- $_ := set $connectors (printf "routing/%s" $app) (dict
+  "error_mode" "propagate"
+  "default_pipelines" (list (printf "logs/%s.store" $app))
+  "table" $table
+) -}}
+{{- $_ := set $pipelines (printf "logs/%s" $app) (dict
+  "receivers" (list (printf "otlp/%s" $app))
+  "processors" (list (printf "transform/%s" $app))
+  "exporters" (list (printf "routing/%s" $app))
+) -}}
+{{- $_ := set $pipelines (printf "logs/%s.store" $app) (dict
+  "receivers" (list (printf "routing/%s" $app))
+  "processors" (list "transform/body")
+  "exporters" (list "otlp_http/audit-loki")
+) -}}
+{{- end }}
+{{- $config := dict
+  "receivers" $receivers
+  "processors" $processors
+  "connectors" $connectors
+  "exporters" $exporters
+  "extensions" (dict "health_check" (dict "endpoint" "0.0.0.0:13133"))
+  "service" (dict
+    "extensions" (list "health_check")
+    "pipelines" $pipelines
+    "telemetry" (dict
+      "logs" (dict "encoding" "json" "sampling" (dict "enabled" false))
+      "metrics" (dict "level" "detailed" "readers" (list (dict "pull" (dict "exporter" (dict "prometheus" (dict "host" "0.0.0.0" "port" 8888))))))
+    )
+  )
+-}}
+{{- toYaml $config }}
+{{- end }}
+
+{{/*
+The audit collector's NetworkPolicy rule for one source: its namespace, to its
+port. Called with the source's entry.
+*/}}
+{{- define "nebari-lgtm-pack.audit.collector.sourceRule" -}}
+- from:
+    - namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: {{ .namespace }}
+  ports:
+    - port: {{ int .port }}
+      protocol: TCP
 {{- end }}

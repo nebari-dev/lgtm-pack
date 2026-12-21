@@ -1,0 +1,24 @@
+{{- if and (include "nebari-lgtm-pack.audit.enabled" .) .Values.audit.sources }}
+{{- include "nebari-lgtm-pack.audit.validate" . }}
+# Each source's namespace may reach its own port of the audit collector and no
+# other: app is a constant of the port, so a namespace that could reach another
+# source's port could write under that source's name. The collector's pods wait
+# in an init container before they listen, so this policy applies first.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "nebari-lgtm-pack.audit.collector.fullname" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "nebari-lgtm-pack.audit.collector.labels" . | nindent 4 }}
+spec:
+  podSelector:
+    matchLabels:
+      {{- include "nebari-lgtm-pack.audit.collector.selectorLabels" . | nindent 6 }}
+  policyTypes:
+    - Ingress
+  ingress:
+    {{- range .Values.audit.sources }}
+    {{- include "nebari-lgtm-pack.audit.collector.sourceRule" . | nindent 4 }}
+    {{- end }}
+{{- end }}
