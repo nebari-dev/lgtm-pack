@@ -55,7 +55,7 @@
 | # | Slice | Repos | PRs | Depends on | Journeys |
 |---|---|---|---|---|---|
 | 1 | lgtm-pack 0.3.2: `promtail.enabled` and the logs receivers pin | lgtm-pack | lgtm-pack#57 | - | 8 |
-| 2 | NIC expand: per-provider kubelet route, every provider still on proxy | NIC | NIC#S2 | - | 6 |
+| 2 | NIC expand: per-provider kubelet route, every provider still on proxy | NIC | NIC#848 | - | 6 |
 | 3 | NIC: collector reads container logs | NIC | NIC#S3 | 1 | 10 |
 | 4 | NIC migrate: aws, azure, hetzner scrape kubelets directly | NIC | NIC#S4 | 2, 3 | 5, 6 |
 | 5 | Reference deployment on 0.3.2 and the new NIC, Promtail still shipping | gitops | gitops#S5 | 1, 4 | 2, 5, 6 |
@@ -182,7 +182,7 @@ Expected: one hunk, `+          receivers: [otlp]`. Comment lines are filtered o
 ## Slice 2: NIC expand: per-provider kubelet route, every provider still on proxy
 **Goal:** NIC can render a direct kubelet route with `nodes/metrics` and no `nodes/proxy`, chosen by a provider capability that no provider sets yet, so every cluster renders today's collector values.
 **Repos / branches:** NIC: `feat/collector-kubelet-route` (base: main)
-**PRs:** NIC#S2 "Choose the collector's kubelet scrape route per provider" (links lgtm-pack spec + plan)
+**PRs:** NIC#848 "Choose the collector's kubelet scrape route per provider" (links lgtm-pack spec + plan)
 **Depends on:** -
 **Contracts touched:** Collector ClusterRole rules and kubelet scrape route, per provider (expand), Provider capability `cluster.InfraSettings.KubeletDirectScrape`, copied to `TemplateData`
 **Docs updated:** NIC: docs/architecture/contracts.md (new; Collector ClusterRole rules and kubelet scrape route, per provider; Provider capability `cluster.InfraSettings.KubeletDirectScrape`, copied to `TemplateData`; Collector DaemonSet name `opentelemetry-collector-agent` in `monitoring`; Series from jobs `kubernetes-cadvisor` and `kubernetes-kubelet`), AGENTS.md (pointer), docs/adr/0021-provider-differences-reach-templates-as-infrasettings.md (NIC's `values/<app>/base.yaml` files are Go templates rendered with `TemplateData`; what differs by provider reaches them as a field each cluster provider sets in `cluster.InfraSettings` (for example `StorageClass`, `LonghornEnabled`), not as a switch on the provider's name)
@@ -303,7 +303,8 @@ Builder decisions (spec "Left to the builder"), made here: keep `role: node` dis
 - [ ] **Step 1: Chart render.** Dump the rendered base (Task 5's dump test with the logs change) to `$S/base.yaml`; write `$S/preset-off.yaml` with `presets: {logsCollection: {enabled: false}}`. `helm template opentelemetry-collector opentelemetry-collector --repo https://open-telemetry.github.io/opentelemetry-helm-charts --version 0.143.0 -n monitoring -f $S/base.yaml` then `yq` the relay ConfigMap's `service.pipelines.logs.receivers` (expect `[otlp, filelog]`) and the DaemonSet's `hostPath.path` list (expect `/var/log/pods`, `/var/lib/docker/containers`, `/var/lib/otelcol`). Repeat with `-f $S/base.yaml -f $S/preset-off.yaml`: expect `[otlp]` and none of those paths.
 - [ ] **Step 2: kind.** `kind create cluster --name logs`; install the chart as in Step 1 with the rendered base. Pods Ready; `kubectl -n monitoring logs ds/opentelemetry-collector-agent | grep -i -e 'read-only file system' -e 'permission denied'` empty.
 - [ ] **Step 3: uid 0 reads (Q17).** The collector image has no shell, so use a debug container: `kubectl -n monitoring debug -it <pod> --image=busybox --target=opentelemetry-collector --profile=general -- sh -c 'ls -ln /var/log/pods | head -3; f=$(find /proc/1/root/var/log/pods -name "*.log" | head -1); head -c1 "$f" >/dev/null && echo READ_OK'`. Expect `READ_OK` and the owner shown.
-- [ ] **Step 4: Journey 10 (kind half).** Run a pod that prints a known string every second for a minute; `kubectl -n monitoring logs ds/opentelemetry-collector-agent --since=2m | grep -c '<known string>'` is 0 and the log shows `basic` summaries (`"resource logs"`); `kubectl top pod -n monitoring` below 512Mi and 250m. Delete the cluster.
+- [ ] **Step 4: Journey 10 (kind half).** Run a pod that prints a known string every second for a minute; `kubectl -n monitoring logs ds/opentelemetry-collector-agent --since=2m | grep -c '<known string>'` is 0 and the log shows `basic` summaries (`"resource logs"`); `kubectl top pod -n monitoring` below 512Mi and 250m.
+- [ ] **Step 5: Real metric names.** Port-forward a collector pod's `:8888` and `curl -s localhost:8888/metrics | grep -E '^otelcol_(receiver_accepted_log_records|exporter_send_failed_log_records)'`. Record the exact names (with or without `_total`) in the plan's Evidence, and correct Task 10's test, Task 16's queries and the Global Constraints abort criteria to them before Slices 4 and 6 use them. Delete the cluster.
 
 ### Task 8: Document the contract and the overlay
 **Rating:** routine
@@ -393,7 +394,7 @@ Controller-only: the reference cluster is shared infrastructure. Ask the user be
 | pin live | `kubectl -n monitoring get cm opentelemetry-collector-overrides -o jsonpath='{.data.relay\.yaml}' \| yq .service.pipelines.logs` | `receivers: [otlp]`, `exporters: [otlphttp/loki]` |
 | marker once | journey 2 marker, Promtail labels | count 1; nothing under `k8s_namespace_name` |
 | journey 6 | `kubectl auth can-i get nodes --subresource=proxy --as=system:serviceaccount:monitoring:<collector SA>`; same for `get secrets`, `list secrets` | `no` three times |
-| journey 6 (NIC) | `KUBECONFIG=$REF_KUBECONFIG make test-journeys` in NIC, `-k telemetry` | pass |
+| journey 6 (NIC) | `KUBECONFIG=$REF_KUBECONFIG PYTEST_ADDOPTS='-k telemetry' make test-journeys` in NIC (the target passes no arguments to pytest) | pass |
 | journey 5 | Mimir `count by (node) (rate(container_cpu_usage_seconds_total[5m]))` and `count by (node) (kubelet_running_pods)` before and after | same node set; Pods and Namespaces dashboards render (screenshots) |
 
 All steps are controller-only and need the user's go-ahead before each change to the cluster.
@@ -591,7 +592,7 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 
 **Files:** Modify `chart/values.yaml` (under `loki.loki`: `limits_config.otlp_config.resource_attributes` exactly as the spec's 0.4.0 block, comment citing `pkg/loghttp/push/otlp_config.go:55-74` at Loki `v3.6.5` and "re-copy when the Loki subchart is bumped"); Test `chart/tests/assert-rendering.sh`
 
-- [ ] **Step 1: Failing assertion:** from the rendered Loki config (`select(.kind == "ConfigMap" and .metadata.name == "test-loki") | .data."config.yaml"`), `.limits_config.otlp_config.resource_attributes.ignore_defaults == true` and the single `index_label` entry's attributes joined with `,` equal the 18 names in the spec's order. Same with `--set loki.loki.limits_config.retention_period=744h` (other keys kept). With a user list (`--set 'loki.loki.limits_config.otlp_config.resource_attributes.attributes_config[0].action=index_label' --set 'loki.loki.limits_config.otlp_config.resource_attributes.attributes_config[0].attributes[0]=k8s.namespace.name'`) the rendered list is the user's one entry (Review Focus 5).
+- [ ] **Step 1: Failing assertion:** from the rendered Loki config (`select(.kind == "ConfigMap" and .metadata.name == "loki") | .data."config.yaml"`), `.limits_config.otlp_config.resource_attributes.ignore_defaults == true` and the single `index_label` entry's attributes joined with `,` equal the 18 names in the spec's order. Same with `--set loki.loki.limits_config.retention_period=744h` (other keys kept). With a user list (`--set 'loki.loki.limits_config.otlp_config.resource_attributes.attributes_config[0].action=index_label' --set 'loki.loki.limits_config.otlp_config.resource_attributes.attributes_config[0].attributes[0]=k8s.namespace.name'`) the rendered list is the user's one entry (Review Focus 5).
 - [ ] **Step 2:** FAIL. **Step 3:** Add the values. **Step 4:** Pass.
 - [ ] **Step 5 (narrated):** on k3d with 0.3.2 and then this chart, push one OTLP log with every attribute set; `logcli series '{}'` output identical before and after.
 - [ ] **Step 6: Commit:** `git commit -m "Name Loki's OTLP index labels in the chart"`

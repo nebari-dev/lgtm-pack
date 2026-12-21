@@ -599,7 +599,8 @@ mimir-distributed:
 promtail:
   # Set false once NIC's collector ships container logs. false also removes
   # Promtail's role and binding, and the logs receivers pin in the collector
-  # override. Unset counts as true. Ignored from 0.4.0, which removes Promtail.
+  # override. Unset or any non-bool value (even the string "false") counts as
+  # true. Ignored from 0.4.0, which removes Promtail.
   enabled: true
   # Replaced by templates/promtail-rbac.yaml: the subchart's role has nodes/proxy,
   # which allows running commands in any container.
