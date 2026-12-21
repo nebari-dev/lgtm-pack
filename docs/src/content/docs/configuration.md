@@ -87,6 +87,12 @@ Grafana roles, is in [Nebari integration](/nebari-integration/).
 
 See [OpenTelemetry collector wiring](/otel-collector/).
 
+## `promtail`: the log shipper
+
+| Value | Default | Purpose |
+|---|---|---|
+| `promtail.enabled` | `true` | Deploy Promtail to ship container logs to Loki. `false` removes Promtail, its role and binding, and the logs receivers pin in the [collector override](/otel-collector/#the-rendered-override). Turn it off only once NIC's collector ships container logs: otherwise no container logs reach Loki. Must be a bool: unset or any other value, including the string `"false"`, counts as `true`. Ignored from 0.4.0, which removes Promtail. |
+
 ## Values this chart sets on subcharts
 
 These are chart defaults you may want to know about before overriding them.
