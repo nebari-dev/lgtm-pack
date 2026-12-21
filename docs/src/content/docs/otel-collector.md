@@ -22,7 +22,8 @@ This is on by default (`otelCollectorOverrides.enabled: true`).
    in a different namespace than the LGTM release.
 3. The collector deep-merges NIC's base config with the override at startup. The override's
    pipelines replace the base `[debug]` exporter lists with `[otlphttp/loki]`,
-   `[otlp/tempo]`, and `[otlphttp/mimir]`. They set nothing else: the merge replaces lists
+   `[otlp/tempo]`, and `[otlphttp/mimir]`. Apart from one exception for logs (see
+   [the rendered override](#the-rendered-override)), they set nothing else: the merge replaces lists
    rather than appending to them, so the receivers and processors (including the
    `k8sattributes` processor that adds `k8s.*` resource attributes) come from NIC's config
    untouched. This depends on NIC's base config defining all three pipelines with their
@@ -49,10 +50,15 @@ exporters:
     tls: { insecure: true }
 service:
   pipelines:
-    logs:    { exporters: [otlphttp/loki] }
+    logs:    { receivers: [otlp], exporters: [otlphttp/loki] }  # receivers only while Promtail is on
     traces:  { exporters: [otlp/tempo] }
     metrics: { exporters: [otlphttp/mimir] }
 ```
+
+While `promtail.enabled` is true (the default), the logs pipeline also sets
+`receivers: [otlp]`, which replaces NIC's list and drops a `filelog` receiver if NIC's
+collector has one, so Promtail and the collector never both ship the same container logs.
+With `promtail.enabled: false` the logs pipeline sets only exporters, like the other two.
 
 The Mimir host and port come from the same helpers the Grafana datasource uses, so the
 override follows the [Mimir deployment mode](/mimir-modes/) automatically —
