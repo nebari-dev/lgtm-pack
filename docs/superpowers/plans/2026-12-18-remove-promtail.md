@@ -2,41 +2,43 @@
 
 > **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
 
-**Goal:** Container logs on NIC clusters reach the pack's Loki through NIC's OTel collector, lgtm-pack 0.4.0 ships no Promtail, and NIC's collector stops using `nodes/proxy` wherever direct kubelet scraping is verified.
+**Goal:** Container logs on NIC clusters reach the pack's Loki through NIC's OTel collector, lgtm-pack 0.5.0 ships no Promtail, and NIC's collector stops using `nodes/proxy` wherever direct kubelet scraping is verified.
 
-**Architecture:** Four ordered steps across three repos (spec "Decisions", Order): lgtm-pack 0.3.2 adds `promtail.enabled` and pins the logs receivers while Promtail is on; NIC adds a per-provider kubelet route and the `logsCollection` preset; the reference deployment moves and cuts over; lgtm-pack 0.4.0 removes Promtail behind a pre-upgrade check. Each slice leaves every repo's `main` deployable.
+**Architecture:** Four ordered steps across three repos (spec "Decisions", Order): lgtm-pack 0.3.2 adds `promtail.enabled` and pins the logs receivers while Promtail is on; NIC adds a per-provider kubelet route and the `logsCollection` preset; the reference deployment moves and cuts over; lgtm-pack 0.5.0 removes Promtail behind a pre-upgrade check. Each slice leaves every repo's `main` deployable.
 
-**Tech Stack:** Helm 3, `yq` v4, bash render tests, GitHub Actions on k3d (lgtm-pack); Go `text/template`, table-driven Go tests, pytest user journeys (NIC); Argo CD GitOps (the reference deployment); OpenTelemetry Collector chart 0.143.0; Loki 3.6.5 (Loki chart 6.53.0).
+**Tech Stack:** Helm 3, `yq` v4, bash render tests, GitHub Actions on k3d (lgtm-pack); Go `text/template`, table-driven Go tests, pytest user journeys (NIC); Argo CD GitOps (the reference deployment); OpenTelemetry Collector chart 0.143.0; Loki 3.7.11 (Loki chart 22.6.0, from lgtm-pack 0.4.0; 3.6.5 and chart 6.53.0 before it).
 
 **Spec:** `docs/superpowers/specs/2026-12-18-remove-promtail-design.md` (approved 2026-12-18, `**Model routing:** on`). Review files beside it. Architect Questions Q1-Q50 and Review Decisions are settled.
+
+**Release numbers (changed 2026-12-22):** Promtail is removed in lgtm-pack 0.5.0, not 0.4.0. lgtm-pack#60 takes 0.4.0 for the chart dependency bumps. Where the spec says 0.4.0, read 0.5.0. Slices 1 to 4 below keep the text they were executed with. This assumes lgtm-pack#60 is released as 0.4.0 before Slice 8 starts; it is approved but not merged. If it does not land, revisit the versions in Slices 8 and 9.
 
 ## Journeys
 
 | # | Item | Proof | Check method | Evidence |
 |---|------|-------|--------------|----------|
-| 1 | Container logs from every namespace reach Loki on NIC with lgtm-pack 0.4.0, and Promtail isn't installed | Loki query of line counts per namespace over 5m lists every namespace with running pods; `kubectl get ds -A` shows no Promtail | narrated: the reference deployment, Loki port-forward, `count_over_time` by namespace query plus `kubectl` output | |
+| 1 | Container logs from every namespace reach Loki on NIC with lgtm-pack 0.5.0, and Promtail isn't installed | Loki query of line counts per namespace over 5m lists every namespace with running pods; `kubectl get ds -A` shows no Promtail | narrated: the reference deployment, Loki port-forward, `count_over_time` by namespace query plus `kubectl` output | |
 | 2 | Each log line arrives once | A unique marker line written by a test pod appears exactly once in Loki | narrated: `kubectl run` echoing a UUID, Loki query count equals 1 | |
 | 3 | A collector restart loses no lines | A test pod writes a numbered line every second; restart the collector DaemonSet; every number appears in Loki with none missing | narrated: counter pod, `kubectl rollout restart`, Loki query and gap check | |
 | 4 | Logs can be filtered by namespace, pod and container with the new label names, and the docs show how | `{k8s_namespace_name="x", k8s_pod_name="y", k8s_container_name="z"}` returns that container's lines; the docs contain the query | narrated: Loki query output plus docs `grep` | |
 | 5 | Kubernetes Views dashboards still show cAdvisor and kubelet data | `container_cpu_usage_seconds_total` and `kubelet_running_pods` have current samples for every node in Mimir; Pods dashboard panels render data | narrated: Mimir query per node plus Grafana panel screenshot | |
 | 6 | On direct-route providers NIC's collector cannot use `nodes/proxy` or read Secrets; on proxy-route providers (`local`, `gcp`, `existing`) it cannot read Secrets and the docs say it keeps `nodes/proxy` | On the reference deployment (direct), `kubectl auth can-i get nodes --subresource=proxy` and `get/list secrets` answer `no` for the collector service account; on a proxy-route render, the ClusterRole has `nodes/proxy` and no Secrets rule, and the NIC docs name the three providers | narrated: `can-i` transcript on the reference deployment; automated: NIC render tests for both routes | |
-| 7 | lgtm-pack 0.4.0 renders no `nodes/proxy` and no Promtail objects | `assert-rendering.sh` fails on any `nodes/proxy` rule and on any object whose name contains `promtail` | automated: `chart/tests/assert-rendering.sh` | |
+| 7 | lgtm-pack 0.5.0 renders no `nodes/proxy` and no Promtail objects | `assert-rendering.sh` fails on any `nodes/proxy` rule and on any object whose name contains `promtail` | automated: `chart/tests/assert-rendering.sh` | |
 | 8 | On 0.3.2, `promtail.enabled: false` removes Promtail and its role; the default renders as 0.3.1 does, except the `relay.yaml` logs receivers pin | Render with the switch off has no Promtail objects and an exporters-only override; default render matches 0.3.1 apart from chart version labels and `service.pipelines.logs.receivers: [otlp]` in `relay.yaml` | automated: new `assert-rendering.sh` cases plus a rendered-output `diff` between 0.3.1 and 0.3.2 with the Grafana password pinned | |
-| 9 | Upgrade from 0.3.1 to 0.4.0 following the docs works; a short gap during the upgrade is fine | Following the upgrade section step by step on k3d (0.3.1 to 0.4.0 with NIC's collector config) ends with logs flowing and no Promtail | narrated: k3d transcript of each documented step plus Loki query | |
+| 9 | Upgrade from 0.3.1 to 0.5.0 following the docs works; a short gap during the upgrade is fine | Following the upgrade section step by step on k3d (0.3.1 to 0.5.0 with NIC's collector config) ends with logs flowing and no Promtail | narrated: k3d transcript of each documented step plus Loki query | |
 | 10 | On NIC without lgtm-pack, the collector reads logs without printing each line again, and stays within its limits | Collector stdout shows only `basic` summaries, not log bodies; `kubectl top` shows it below its 512Mi and 250m limits on the reference deployment and kind | narrated: collector log excerpt plus `kubectl top pod` | |
 | 11 | Docs explain how to send logs to the pack's Loki without NIC | The docs section exists and its example collector config gets logs into Loki on a plain k3d cluster | narrated: apply the documented config on k3d, Loki query | |
 
 ## Global Constraints
 
 - lgtm-pack is public. Nothing committed to lgtm-pack (this plan included) names the reference deployment's cluster, hosts, account, AWS profile, region or runbook details. Write "the reference deployment" and `<gitops-repo>`. Reference-cluster access comes from a scratch kubeconfig in `$REF_KUBECONFIG`, made as the reference deployment's own RUNBOOK says; never the operator's default kubeconfig.
-- Versions: Promtail subchart `6.17.1`; collector chart `0.143.0`; collector image `otel/opentelemetry-collector-k8s:0.143.0`; Loki chart `6.53.0` (Loki 3.6.5); lgtm-pack `0.3.2` then `0.4.0`; `kubeVersion: ">=1.29.0-0"` unchanged.
+- Versions: Promtail subchart `6.17.1`; collector chart `0.143.0`; collector image `otel/opentelemetry-collector-k8s:0.143.0`; Loki chart `6.53.0` (Loki 3.6.5) in lgtm-pack 0.3.2, `22.6.0` (Loki 3.7.11) from 0.4.0 (lgtm-pack#60); lgtm-pack `0.3.2`, then `0.4.0` (lgtm-pack#60, not part of this plan), then `0.5.0`; `kubeVersion: ">=1.29.0-0"` unchanged.
 - `promtail.enabled` is read with `ne .Values.promtail.enabled false` (bool only, matching Helm's `condition:`). `otelCollectorOverrides.requireContainerLogs` is read so that only an explicit false skips the check (see Review Focus 1).
 - The override sets only `exporters` on NIC's `logs`, `traces`, `metrics`, except `logs.receivers: [otlp]` in 0.3.2 exactly while `promtail.enabled` is not false (Q42). Processors are never set.
 - No `insecure_skip_verify` anywhere. The collector never gets a Secrets rule on either route.
 - Collector resources stay `requests: cpu 50m, memory 256Mi; limits: cpu 250m, memory 512Mi`.
 - Hook waits for the DaemonSet: up to 5 minutes (60 x 5s), both hooks.
 - Cutover abort criteria (verbatim, spec Q46): any `loki_discarded_samples_total` increase, collector memory within 20% of its limit, or `otelcol_exporter_send_failed_log_records_total` increasing. Rollback: `promtail.enabled: true`.
-- Loki index-label list: Loki 3.6.5's 18 built-in attributes in the spec's order, with `ignore_defaults: true`.
+- Loki index-label list: Loki's 18 built-in attributes in the spec's order, with `ignore_defaults: true`. The list is the same in 3.6.5 and 3.7.11 (`pkg/loghttp/push/otlp_config.go` compared at both tags, 2026-12-22).
 - Commits: no AI attribution; `CLAUDE.md` never committed; no em dashes in any text. Ask before each commit whether to commit all changes or only the slice's.
 - OpenTelemetry: nothing new to instrument (spec Decisions); the collector's own metrics on 8888 are the observability for this work.
 
@@ -56,15 +58,15 @@
 |---|---|---|---|---|---|
 | 1 | lgtm-pack 0.3.2: `promtail.enabled` and the logs receivers pin | lgtm-pack | lgtm-pack#57 | - | 8 |
 | 2 | NIC expand: per-provider kubelet route, every provider still on proxy | NIC | NIC#848 | - | 6 |
-| 3 | NIC: collector reads container logs | NIC | NIC#S3 | 1 | 10 |
-| 4 | NIC migrate: aws, azure, hetzner scrape kubelets directly | NIC | NIC#S4 | 2, 3 | 5, 6 |
+| 3 | NIC: collector reads container logs | NIC | NIC#849 | 1 | 10 |
+| 4 | NIC migrate: aws, azure, hetzner scrape kubelets directly | NIC | NIC#851 | 2, 3 | 5, 6 |
 | 5 | Reference deployment on 0.3.2 and the new NIC, Promtail still shipping | gitops | gitops#S5 | 1, 4 | 2, 5, 6 |
 | 6 | Reference deployment cutover: Promtail off | gitops | gitops#S6 | 5 | 2, 3, 4, 10 |
 | 7 | lgtm-pack CI and Tilt run NIC's real collector from a pinned fixture | lgtm-pack | lgtm-pack#S7 | 3 | 2 |
-| 8 | lgtm-pack 0.4.0: Promtail removed behind a pre-upgrade check | lgtm-pack | lgtm-pack#S8 | 4, 6, 7 | 4, 7, 9, 11 |
-| 9 | Reference deployment on 0.4.0 | gitops | gitops#S9 | 8 | 1, 2, 3, 4, 5, 6, 10 |
+| 8 | lgtm-pack 0.5.0: Promtail removed behind a pre-upgrade check | lgtm-pack | lgtm-pack#S8 | 4, 6, 7 | 4, 7, 9, 11 |
+| 9 | Reference deployment on 0.5.0 | gitops | gitops#S9 | 8 | 1, 2, 3, 4, 5, 6, 10 |
 
-Merge order: lgtm-pack#S1 (release 0.3.2) and NIC#S2 in parallel -> NIC#S3 -> NIC#S4 -> gitops#S5 -> gitops#S6; lgtm-pack#S7 after NIC#S3 -> NIC tagged release carrying S3 and S4 (maintainers cut it; not a slice) -> lgtm-pack#S8 (release 0.4.0) -> gitops#S9.
+Merge order: lgtm-pack#S1 (release 0.3.2) and NIC#S2 in parallel -> NIC#S3 -> NIC#S4 -> gitops#S5 -> gitops#S6; lgtm-pack#S7 after NIC#S3 -> NIC tagged release carrying S3 and S4 (maintainers cut it; not a slice) and lgtm-pack#60 (release 0.4.0) -> lgtm-pack#S8 (release 0.5.0) -> gitops#S9.
 
 `gitops` is `<gitops-repo>`, the reference deployment's private repo; its PRs never link back by name from lgtm-pack.
 
@@ -417,9 +419,32 @@ Controller-only: the reference cluster is shared infrastructure. Ask the user be
 | marker once | journey 2 marker, Promtail labels | count 1; nothing under `k8s_namespace_name` |
 | journey 6 | `kubectl auth can-i get nodes --subresource=proxy --as=system:serviceaccount:monitoring:<collector SA>`; same for `get secrets`, `list secrets` | `no` three times |
 | journey 6 (NIC) | `KUBECONFIG=$REF_KUBECONFIG PYTEST_ADDOPTS='-k telemetry' make test-journeys` in NIC (the target passes no arguments to pytest) | pass |
-| journey 5 | Mimir `count by (node) (rate(container_cpu_usage_seconds_total[5m]))` and `count by (node) (kubelet_running_pods)` before and after | same node set; Pods and Namespaces dashboards render (screenshots) |
+| journey 5 | Mimir `count by (kubernetes_io_hostname) (rate(container_cpu_usage_seconds_total[5m]))` and `count by (kubernetes_io_hostname) (kubelet_running_pods)` before. The same after, grouped `by (node)` if the NIC commit carries NIC#854 and by `kubernetes_io_hostname` if not | same node set; Pods and Namespaces dashboards render (screenshots) |
 
 All steps are controller-only and need the user's go-ahead before each change to the cluster.
+
+**Status (2026-12-22):** Tasks 12 and 13 are done. Task 14 waits for NIC#848, NIC#849 and NIC#851 to merge. The rows for journeys 5 and 6 have no evidence until then.
+
+**Validation evidence so far (2026-12-22, reference deployment, 6 nodes, lgtm-pack 0.3.2, NIC not yet upgraded):**
+| Step | Result |
+|---|---|
+| pin live (Task 12) | App Synced and Healthy on 0.3.2. Logs pipeline in the override: `receivers: [otlp]`, `exporters: [otlphttp/loki]`. Promtail 6/6 Running, collector 6/6 |
+| trial overlay (Task 13 Step 2) | Collector 6/6 Ready, 0 restarts, no `read-only file system` or `permission denied` lines. The chart config lists `filelog` in the logs receivers; the override, loaded second, pins `[otlp]`. No pod logged any `filelog` activity |
+| marker once (Task 13 Step 2, with the trial overlay on) | count 1 across all streams, with Promtail labels; nothing under `k8s_namespace_name`. Repeat after Task 14 |
+| trial removed (Task 13 Step 3) | Chart render byte-identical to the one before the trial. Collector 6/6 Ready, 0 restarts; `filelog`, `file_storage`, the uid 0 security context, the hostPaths and the tolerations are gone. Promtail 6/6. `/var/lib/otelcol` stays on the nodes |
+
+**Found during Task 13, not caused by it:** Mimir was rejecting some cAdvisor series (`container_blkio_device_usage_total`, `container_memory_failures_total`) for having 31 labels against its default limit of 30. The kubelet jobs' `labelmap` copies every node label onto every series. Filed as NIC#853. Raising Mimir's limit was considered and dropped, because the number of node labels has no bound.
+
+**Node label trial (same day, separate overlay, removed with the first):** the `labelmap` in both kubelet jobs replaced by one `node` label, on the API-server proxy route.
+| Check | Before | After |
+|---|---|---|
+| Mimir label-limit rejections | 60 in 10 minutes | 0 after the rollout |
+| `container_cpu_usage_seconds_total` series per node | 118, 54, 72, 103, 64, 71 | same six counts |
+| `container_blkio_device_usage_total` series | 402 | 714 |
+| `container_memory_failures_total` series | 1520 | 1928 |
+| all cAdvisor series | 32123 | 32843 |
+
+The Nodes dashboard's queries returned data for one node when run against Mimir (32 pods for CPU, 32 for memory, 6 volume claims); the dashboard itself was not opened. `kubelet_node_name` has a `node` label of its own, which becomes `exported_node`. The fix is NIC#854, stacked on NIC#851. It has not run live on the direct route. The rejections came back when the trial was removed and will continue until NIC#854 is deployed.
 
 ### Task 12: lgtm-pack 0.3.2
 **Rating:** routine
@@ -442,7 +467,7 @@ All steps are controller-only and need the user's go-ahead before each change to
 
 **Files:** gitops `apps/values/opentelemetry-collector/base.yaml` and the other NIC-written files (by `nic deploy --regen-apps`, not by hand); the RUNBOOK's regen repairs; `docs/RUNBOOK.md` NIC pin
 
-- [ ] **Step 1:** Choose the NIC commit: NIC `main` with Slices 2-4 if #801 has merged, otherwise the #801 branch rebased on that `main` (Q6). Record the commit.
+- [ ] **Step 1:** Choose the NIC commit: NIC `main` with Slices 2-4 if #801 has merged, otherwise the #801 branch rebased on that `main` (Q6). Record the commit, and whether it carries NIC#854: that decides the label in the journey 5 query, and without it Mimir keeps rejecting some cAdvisor series (NIC#853).
 - [ ] **Step 2:** Baseline journey 5 queries and dashboard screenshots.
 - [ ] **Step 3:** Build `nic` at that commit and run the RUNBOOK's deploy procedure with `--regen-apps`, then its documented repairs. Commit, PR, merge after go-ahead.
 - [ ] **Step 4:** Run every Validation row. Update the RUNBOOK's NIC pin and the regen note.
@@ -470,14 +495,14 @@ All steps are controller-only and need the user's go-ahead before each change to
 ### Task 15: Write the cutover procedure before the cutover
 **Rating:** routine
 
-**Files:** gitops `docs/RUNBOOK.md` (cutover section: the three abort criteria verbatim from Global Constraints, the rollback `promtail.enabled: true`, then `ingestion_rate_mb` or `include_file_path` as follow-ups; Loki query examples with the new labels; Promtail removed from the expected-pods line), `docs/architecture/contracts.md` ("OTLP endpoint" row Shape gains: the collector also ships container logs from the NIC commit in Slice 5, and lgtm-pack 0.4.0 depends on it)
+**Files:** gitops `docs/RUNBOOK.md` (cutover section: the three abort criteria verbatim from Global Constraints, the rollback `promtail.enabled: true`, then `ingestion_rate_mb` or `include_file_path` as follow-ups; Loki query examples with the new labels; Promtail removed from the expected-pods line), `docs/architecture/contracts.md` ("OTLP endpoint" row Shape gains: the collector also ships container logs from the NIC commit in Slice 5, and lgtm-pack 0.5.0 depends on it)
 
 - [ ] **Step 1:** Write, PR, merge.
 
 ### Task 16: Cut over and measure
 **Rating:** complex
 
-**Files:** gitops `apps/pack-values/lgtm-pack.yaml` (`promtail: {enabled: false}` with a comment: keep through 0.4.0 so a rollback to 0.3.2 does not bring Promtail back; remove in a later cleanup)
+**Files:** gitops `apps/pack-values/lgtm-pack.yaml` (`promtail: {enabled: false}` with a comment: keep through 0.5.0 so a rollback to 0.3.2 or 0.4.0 does not bring Promtail back; remove in a later cleanup)
 
 - [ ] **Step 1: Baseline (30 min before):** Loki received bytes rate, `sum by (reason) (increase(loki_discarded_samples_total[30m]))`, `otelcol_exporter_send_failed_log_records_total`, collector memory per pod against 512Mi. Start the journey 3 counter pod.
 - [ ] **Step 2:** Merge after go-ahead. Promtail pruned; override exporters-only; rollout hook restarts the collector.
@@ -538,11 +563,11 @@ All steps are controller-only and need the user's go-ahead before each change to
 
 **Checkpoint (controller, after the last task; implementers ignore):** run validation, paste evidence, open PR(s), STOP for go-ahead.
 
-## Slice 8: lgtm-pack 0.4.0: Promtail removed behind a pre-upgrade check
-**Goal:** lgtm-pack 0.4.0 ships no Promtail, refuses to upgrade onto a collector that does not read container logs, owns the Loki index-label list, and documents the upgrade.
-**Repos / branches:** lgtm-pack: `feat/lgtm-0.4.0` (base: main)
-**PRs:** lgtm-pack#S8 "Remove Promtail; NIC's collector ships container logs (0.4.0)". Over the 400-line guide on purpose: the release workflow fires on any `chart/Chart.yaml` change on `main`, so the removal, its docs and the version must merge together. Each task is its own commit for review.
-**Depends on:** Slice 4, Slice 6, Slice 7, and a tagged NIC release carrying Slices 3 and 4
+## Slice 8: lgtm-pack 0.5.0: Promtail removed behind a pre-upgrade check
+**Goal:** lgtm-pack 0.5.0 ships no Promtail, refuses to upgrade onto a collector that does not read container logs, owns the Loki index-label list, and documents the upgrade.
+**Repos / branches:** lgtm-pack: `feat/lgtm-0.5.0` (base: main)
+**PRs:** lgtm-pack#S8 "Remove Promtail; NIC's collector ships container logs (0.5.0)". Over the 400-line guide on purpose: the release workflow fires on any `chart/Chart.yaml` change on `main`, so the removal, its docs and the version must merge together. Each task is its own commit for review.
+**Depends on:** Slice 4, Slice 6, Slice 7, lgtm-pack#60 released as 0.4.0, and a tagged NIC release carrying Slices 3 and 4
 **Contracts touched:** Chart values `promtail.*` and `rbac.promtail.create`, and the Promtail objects they produce (contract), Loki label names on container logs (contract), Chart value `loki.loki.limits_config.otlp_config.resource_attributes`: which OTLP resource attributes become Loki index labels, Content of `relay.yaml`: which pipeline keys the override sets, Chart value `otelCollectorOverrides.requireContainerLogs`, Helm install notes (`NOTES.txt`)
 **Docs updated:** lgtm-pack: docs/architecture/contracts.md (Chart value `loki.loki.limits_config.otlp_config.resource_attributes`: which OTLP resource attributes become Loki index labels; Chart value `otelCollectorOverrides.requireContainerLogs`; Helm install notes (`NOTES.txt`); Loki label names on container logs; Content of `relay.yaml`: which pipeline keys the override sets; Chart value `promtail.enabled` marked removed), docs/architecture/patterns.md, docs/src/content/docs/{deployment,otel-collector,index,architecture,configuration,getting-started,local-development}.md
 **Advances journeys:** 4, 7, 9, 11
@@ -555,7 +580,7 @@ All steps are controller-only and need the user's go-ahead before each change to
 | CI | `test.yaml` on the PR | green, including the upgrade-stop steps |
 | Argo CD PreSync | Task 25 Step 6 | sync stopped in PreSync; Promtail still Running |
 | Loki labels (k3d) | Task 23 Step 5 | `logcli series` identical before and after |
-| journey 9 | follow `deployment.md` "Upgrading from 0.3.x" on k3d from 0.3.1 | logs flow, no Promtail; transcript |
+| journey 9 | follow `deployment.md` "Upgrading from 0.4.0 or earlier" on k3d from 0.3.1, with the 0.4.0 steps for 0.3.2 or earlier first | logs flow, no Promtail; transcript |
 | journey 11 | apply the bring-your-own collector config from `otel-collector.md` on a plain k3d | marker in Loki |
 | journey 4 docs | `grep -n 'k8s_namespace_name' docs/src/content/docs/deployment.md docs/src/content/docs/otel-collector.md` | the filter query is in both |
 | docs | `make docs-build && make docs-check-links` | pass |
@@ -576,13 +601,13 @@ All steps are controller-only and need the user's go-ahead before each change to
 **Rating:** routine
 
 **Files:**
-- Modify: `chart/Chart.yaml` (version `0.4.0`; promtail dependency removed), `chart/Chart.lock` (regenerated)
+- Modify: `chart/Chart.yaml` (version `0.5.0`; promtail dependency removed), `chart/Chart.lock` (regenerated)
 - Modify: `chart/values.yaml:96-108` (RBAC comment and `rbac.promtail` removed; `rbac.defaultsLoaded` and its guard stay), `:594-610` (Promtail block removed)
 - Delete: `chart/templates/promtail-rbac.yaml`
 - Modify: `chart/templates/otel-collector-config-patch.yaml` (pin removed; header comment back to exporters-only)
 - Test: `chart/tests/assert-rendering.sh` (Slice 1's switch cases, the Promtail binding assertion and `rbac.promtail.create` in NO_RBAC removed; new assertions below)
 
-- [ ] **Step 1: Failing assertions:** for DEFAULT_OUT and DIST_OUT, `promtail_objects` empty and every pipeline's keys are exactly `exporters` (Q42, 0.4.0 half); LEFTOVER_OUT with `--set promtail.enabled=true --set rbac.promtail.create=true --set promtail.rbac.create=true` renders without error and with no Promtail objects. The existing `indirect_readers` check already fails on `nodes/proxy` (journey 7).
+- [ ] **Step 1: Failing assertions:** for DEFAULT_OUT and DIST_OUT, `promtail_objects` empty and every pipeline's keys are exactly `exporters` (Q42, 0.5.0 half); LEFTOVER_OUT with `--set promtail.enabled=true --set rbac.promtail.create=true --set promtail.rbac.create=true` renders without error and with no Promtail objects. The existing `indirect_readers` check already fails on `nodes/proxy` (journey 7).
 - [ ] **Step 2:** FAIL. **Step 3:** Remove as listed; `helm dependency update chart`. **Step 4:** Pass.
 - [ ] **Step 5: Commit:** `git commit -m "Remove Promtail"`
 
@@ -612,11 +637,11 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 ### Task 23: Loki index labels owned by the chart
 **Rating:** routine
 
-**Files:** Modify `chart/values.yaml` (under `loki.loki`: `limits_config.otlp_config.resource_attributes` exactly as the spec's 0.4.0 block, comment citing `pkg/loghttp/push/otlp_config.go:55-74` at Loki `v3.6.5` and "re-copy when the Loki subchart is bumped"); Test `chart/tests/assert-rendering.sh`
+**Files:** Modify `chart/values.yaml` (under `loki.loki`: `limits_config.otlp_config.resource_attributes` exactly as the spec's block for this release, comment citing `pkg/loghttp/push/otlp_config.go:56-75` at Loki `v3.7.11` and "re-copy when the Loki subchart is bumped"); Test `chart/tests/assert-rendering.sh`
 
 - [ ] **Step 1: Failing assertion:** from the rendered Loki config (`select(.kind == "ConfigMap" and .metadata.name == "loki") | .data."config.yaml"`), `.limits_config.otlp_config.resource_attributes.ignore_defaults == true` and the single `index_label` entry's attributes joined with `,` equal the 18 names in the spec's order. Same with `--set loki.loki.limits_config.retention_period=744h` (other keys kept). With a user list (`--set 'loki.loki.limits_config.otlp_config.resource_attributes.attributes_config[0].action=index_label' --set 'loki.loki.limits_config.otlp_config.resource_attributes.attributes_config[0].attributes[0]=k8s.namespace.name'`) the rendered list is the user's one entry (Review Focus 5).
 - [ ] **Step 2:** FAIL. **Step 3:** Add the values. **Step 4:** Pass.
-- [ ] **Step 5 (narrated):** on k3d with 0.3.2 and then this chart, push one OTLP log with every attribute set; `logcli series '{}'` output identical before and after.
+- [ ] **Step 5 (narrated):** on k3d with 0.4.0 and then this chart, push one OTLP log with every attribute set; `logcli series '{}'` output identical before and after.
 - [ ] **Step 6: Commit:** `git commit -m "Name Loki's OTLP index labels in the chart"`
 
 ### Task 24: Install notes without the override
@@ -633,25 +658,25 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 
 **Files:** Modify `.github/workflows/test.yaml` (new steps after Slice 7's marker steps; matrix `monolithic` only for the upgrade-stop steps)
 
-- [ ] **Step 1:** Re-install from the published 0.3.2: `helm repo add nebari https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/`; install `nebari/nebari-lgtm-pack --version 0.3.2` as release `old` in namespace `upgrade` with `otelCollectorOverrides.daemonSetName=stub-no-logs`, after applying a pause-image DaemonSet `stub-no-logs` in `monitoring` (the old stub YAML, renamed). Note the override ConfigMap name is fixed, so this release must run after the main release is uninstalled; order the steps that way.
+- [ ] **Step 1:** Re-install from the published 0.4.0 (not 0.3.2: Step 2 uses `--reuse-values`, which lgtm-pack#60 rules out when upgrading from 0.3.2 or earlier): `helm repo add nebari https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/`; install `nebari/nebari-lgtm-pack --version 0.4.0` as release `old` in namespace `upgrade` with `otelCollectorOverrides.daemonSetName=stub-no-logs`, after applying a pause-image DaemonSet `stub-no-logs` in `monitoring` (the old stub YAML, renamed). Note the override ConfigMap name is fixed, so this release must run after the main release is uninstalled; order the steps that way.
 - [ ] **Step 2:** `helm upgrade old chart -n upgrade --reuse-values --timeout 10m` fails; `kubectl -n monitoring logs job/old-nebari-lgtm-pack-otel-check` contains `does not mount /var/log/pods`; `kubectl -n upgrade get ds old-promtail` still exists.
 - [ ] **Step 3:** Same with `--set otelCollectorOverrides.daemonSetName=missing-ds`: fails after the wait with `not found after 5m`.
 - [ ] **Step 4:** With `--set otelCollectorOverrides.requireContainerLogs=false`: succeeds. Then against the real collector (`daemonSetName=opentelemetry-collector-agent`, no opt-out): succeeds and Promtail is gone.
 - [ ] **Step 5:** Push; green. **Commit:** `git commit -m "Test that the pre-upgrade check stops an upgrade"`
-- [ ] **Step 6 (narrated, Design Risks "A failed pre-upgrade hook leaves Promtail running under Argo CD"):** on k3d with Argo CD installed, an Application on 0.3.2 from the chart repo, then pointed at this branch's `chart` path, against `stub-no-logs`: the sync fails in PreSync and `old-promtail` pods stay Running. Paste the Argo CD sync status.
+- [ ] **Step 6 (narrated, Design Risks "A failed pre-upgrade hook leaves Promtail running under Argo CD"):** on k3d with Argo CD installed, an Application on 0.4.0 from the chart repo, then pointed at this branch's `chart` path, against `stub-no-logs`: the sync fails in PreSync and `old-promtail` pods stay Running. Paste the Argo CD sync status.
 
-### Task 26: Documentation for 0.4.0
+### Task 26: Documentation for 0.5.0
 **Rating:** routine
 
-**Files:** `docs/src/content/docs/deployment.md` ("Upgrading from 0.3.x": required NIC version from Task 20, move to 0.3.2 or later before that NIC, the label mapping table `namespace -> k8s_namespace_name`, `pod -> k8s_pod_name`, `container -> k8s_container_name`, `service_name`, `app`, `job` with what each becomes, removed keys `promtail.*` and `rbac.promtail.create`, the check and its opt-out, the `monitoring`-namespace-missing error, a filter query); `otel-collector.md` (container log path, the check, bring-your-own collector with a complete `filelog` to `otlphttp` config, checkpoint folder `/var/lib/otelcol` survives reboots and uninstall, the override rule and connector-fed pipelines with the spec's routing example marked "not built"); `index.md:37`, `architecture.md:20-46`, `configuration.md:18,40-51,179`, `getting-started.md:52,110-115`, `local-development.md:44,79-80` (Promtail removed, new labels); `docs/architecture/contracts.md`, `docs/architecture/patterns.md` (override rule entry: back to exporters only)
+**Files:** `docs/src/content/docs/deployment.md` ("Upgrading from 0.4.0 or earlier", beside the 0.3.2 section from lgtm-pack#60: required NIC version from Task 20, move to 0.3.2 or later before that NIC, the label mapping table `namespace -> k8s_namespace_name`, `pod -> k8s_pod_name`, `container -> k8s_container_name`, `service_name`, `app`, `job` with what each becomes, removed keys `promtail.*` and `rbac.promtail.create`, the check and its opt-out, the `monitoring`-namespace-missing error, a filter query); `otel-collector.md` (container log path, the check, bring-your-own collector with a complete `filelog` to `otlphttp` config, checkpoint folder `/var/lib/otelcol` survives reboots and uninstall, the override rule and connector-fed pipelines with the spec's routing example marked "not built"); `index.md:37`, `architecture.md:20-46`, `configuration.md:18,40-51,179`, `getting-started.md:52,110-115`, `local-development.md:44,79-80` (Promtail removed, new labels); `docs/architecture/contracts.md`, `docs/architecture/patterns.md` (override rule entry: back to exporters only)
 
-- [ ] **Step 1:** Write. **Step 2:** Journey 9 and 11 walks on k3d per Validation; fix the docs where a step does not work as written. **Step 3:** `make docs-build && make docs-check-links`. **Step 4: Commit:** `git commit -m "Document the 0.4.0 upgrade and bring-your-own collectors"`
+- [ ] **Step 1:** Write. **Step 2:** Journey 9 and 11 walks on k3d per Validation; fix the docs where a step does not work as written. **Step 3:** `make docs-build && make docs-check-links`. **Step 4: Commit:** `git commit -m "Document the 0.5.0 upgrade and bring-your-own collectors"`
 
 **Checkpoint (controller, after the last task; implementers ignore):** run validation, paste evidence, open PR(s), STOP for go-ahead.
 
-## Slice 9: Reference deployment on 0.4.0
-**Goal:** The reference deployment runs lgtm-pack 0.4.0 with no Promtail, the check passed, and every journey holds on the live cluster.
-**Repos / branches:** gitops: `lgtm-pack-0.4.0` (base: main)
+## Slice 9: Reference deployment on 0.5.0
+**Goal:** The reference deployment runs lgtm-pack 0.5.0 with no Promtail, the check passed, and every journey holds on the live cluster.
+**Repos / branches:** gitops: `lgtm-pack-0.5.0` (base: main)
 **PRs:** gitops#S9
 **Depends on:** Slice 8
 **Contracts touched:** none
@@ -664,12 +689,12 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 | journey 1 | `sum by (k8s_namespace_name) (count_over_time({k8s_namespace_name=~".+"}[5m]))` vs `kubectl get pods -A --field-selector=status.phase=Running -o jsonpath='{..metadata.namespace}' \| tr ' ' '\n' \| sort -u`; `kubectl get ds -A` | every namespace listed; no Promtail |
 | journeys 2-6, 10 | the Slice 5 and Slice 6 rows again | same results |
 
-### Task 27: Move to 0.4.0
+### Task 27: Move to 0.5.0
 **Rating:** routine
 
-**Files:** gitops `apps/pack-apps/lgtm-pack.yaml` (`targetRevision: 0.4.0`); `apps/pack-values/lgtm-pack.yaml` keeps `promtail.enabled: false`; `docs/RUNBOOK.md`
+**Files:** gitops `apps/pack-apps/lgtm-pack.yaml` (`targetRevision: 0.5.0`); `apps/pack-values/lgtm-pack.yaml` keeps `promtail.enabled: false`; `docs/RUNBOOK.md`
 
-- [ ] **Step 1:** Change, PR, merge after go-ahead. **Step 2:** Run every Validation row; paste evidence into the Journeys table's Evidence column for 1-6 and 10.
+- [ ] **Step 1:** If the deployment is still on 0.3.2, do the operator steps in `deployment.md` "Upgrading from 0.3.2 or earlier" first (from lgtm-pack#60: flush Tempo, back up Grafana's database if it is persistent). Then change, PR, merge after go-ahead. **Step 2:** Run every Validation row; paste evidence into the Journeys table's Evidence column for 1-6 and 10.
 
 **Checkpoint (controller, after the last task; implementers ignore):** run validation, paste evidence, open PR(s), STOP for go-ahead.
 
@@ -698,3 +723,10 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 | 4 | 10 | Container logs journey always asserts | Skips, with the reason, when `filelog` is undefined or a mounted override leaves it out of the logs pipeline | Checkpoint C1: Slice 5's designed state (lgtm-pack 0.3.2 with Promtail on) has `filelog` unused | yes (2026-12-21) |
 | 4 | 11 | Overlays replace `clusterRole.rules` and the two kubelet jobs | Each overlay restates all three scrape jobs, `kubernetes-pods` included | Lists replace in Helm values; leaving it out would silently stop pod scraping | yes (2026-12-21) |
 | 4 | 10, 11 | One commit per task | Committed at the slice checkpoint | Same ruling as Slices 1 to 3 | yes (2026-12-21) |
+| 5 | - | One gitops PR for the slice | One per change to the cluster: 0.3.2, the logs trial, the node label trial, removing both trials | Each change needed its own go-ahead and its own check | yes (2026-12-22) |
+| 5 | 13 | Trial blocks copied from NIC `main` | Copied from NIC#849 (`bd5d12b2`) | `main` does not carry Slice 3 yet | yes (2026-12-22) |
+| 5 | 13 | `filelog` idle, shown by the effective config | Shown by the two config files in load order and by the pods' logs | The collector's own metrics do not reach Mimir | yes (2026-12-22) |
+| 5 | 13 | No node label work | Trial overlay for the `node` label, NIC#853 and its fix NIC#854 | Mimir rejected cAdvisor series; the fix had to be tested before the issue was filed. Changes the series contract: the node's own labels leave the series | yes (2026-12-22) |
+| 5 | 14 | Journey 5 query groups `by (node)` before and after | Baseline groups by `kubernetes_io_hostname` | The series carry no `node` label until NIC#854 | yes (2026-12-22) |
+| 6, 8, 9 | - | Promtail removed in 0.4.0, on Loki chart 6.53.0 | Removed in 0.5.0, on Loki chart 22.6.0 | lgtm-pack#60 takes 0.4.0 for the dependency bumps | yes (2026-12-22) |
+| 8 | 25 | Upgrade-stop test starts from the published 0.3.2 | Starts from the published 0.4.0 | The test uses `--reuse-values`, which lgtm-pack#60 rules out when upgrading from 0.3.2 or earlier | yes (2026-12-22) |
