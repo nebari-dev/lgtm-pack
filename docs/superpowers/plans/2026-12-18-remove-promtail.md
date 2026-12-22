@@ -35,7 +35,7 @@
 - No `insecure_skip_verify` anywhere. The collector never gets a Secrets rule on either route.
 - Collector resources stay `requests: cpu 50m, memory 256Mi; limits: cpu 250m, memory 512Mi`.
 - Hook waits for the DaemonSet: up to 5 minutes (60 x 5s), both hooks.
-- Cutover abort criteria (verbatim, spec Q46): any `loki_discarded_samples_total` increase, collector memory within 20% of its limit, or `otelcol_exporter_send_failed_log_records` increasing. Rollback: `promtail.enabled: true`.
+- Cutover abort criteria (verbatim, spec Q46): any `loki_discarded_samples_total` increase, collector memory within 20% of its limit, or `otelcol_exporter_send_failed_log_records_total` increasing. Rollback: `promtail.enabled: true`.
 - Loki index-label list: Loki 3.6.5's 18 built-in attributes in the spec's order, with `ignore_defaults: true`.
 - Commits: no AI attribution; `CLAUDE.md` never committed; no em dashes in any text. Ask before each commit whether to commit all changes or only the slice's.
 - OpenTelemetry: nothing new to instrument (spec Decisions); the collector's own metrics on 8888 are the observability for this work.
@@ -278,6 +278,16 @@ Builder decisions (spec "Left to the builder"), made here: keep `role: node` dis
 | chart render | Task 7 Step 1 commands | default: `filelog` in logs receivers after `otlp`, hostPath `/var/log/pods`, `runAsUser: 0`; preset-off overlay: no `filelog`, no `/var/log/pods` |
 | kind | Task 7 Steps 2-4 | uid 0 reads a pod log; pods Ready with read-only root; collector stdout has no log bodies; `kubectl top` under 512Mi and 250m |
 
+**Validation evidence (2026-12-21, NIC `feat/collector-container-logs`, run on the working tree before commit, stacked on `feat/collector-kubelet-route` @ `1d31ea0e` because NIC#848 is open; commits `6c259e74` (values and test), `bd5d12b2` (docs); PR NIC#849, stack #850):**
+| Step | Result |
+|---|---|
+| unit | `go test ./pkg/argocd/... ./pkg/providers/... -count=1`: all `ok`; `make check`: exit 0, `All checks passed successfully` |
+| chart render | chart 0.143.0 with the rendered base: logs receivers `[otlp, filelog]`; DaemonSet hostPaths `/var/log/pods`, `/var/lib/otelcol`, `/var/lib/docker/containers`; container `securityContext` exactly as set. With the preset-off overlay: `[otlp]` and none of those hostPaths |
+| kind | pods `1/1 Running`, no `read-only file system` or `permission denied` in collector logs; debug container: pod log dirs owned `0:0`, `READ_OK`; known string counted 0 times in collector stdout, which shows only `basic` summaries (`"resource logs": 11, "log records": 12`); `kubectl top`: 23m CPU, 43Mi (limits 250m, 512Mi) |
+| metric names | `otelcol_receiver_accepted_log_records_total{receiver="filelog"}` = 248; `otelcol_exporter_send_failed_log_records_total{exporter="debug"}` = 0. Plan updated to the `_total` names in Global Constraints, Task 10 and Task 16 |
+
+**Checkpoint review:** fable-reviewer, base `1d31ea0e`, working tree. No blocking findings. C1 (minor, design choice for the user): the preset renders `start_at: end`, so on a node's first collector start (a new node, or `/var/lib/otelcol` wiped) lines written before the first poll are not collected; with a checkpoint, restarts resume and new files are read from the beginning (contrib v0.143.0 `pkg/stanza/fileconsumer/file.go:61-63`). User decision (2026-12-21): accept, documented in one sentence in ADR-0008 and the contracts.md entry; `start_at: beginning` would re-ship every existing file at the Slice 6 cutover. C2 (minor): the preset-off overlay doc implied the pre-slice posture returns, but the container stays uid 0; fixed with a sentence on overriding `runAsUser`/`runAsGroup`. Undeclared deviations: commit-at-checkpoint (row added) and the contracts entry's `Since:` lacking the spec reference (fixed). Reviewer re-rendered through chart 0.143.0: `[otlp, filelog]`, hostPath `/var/log/pods`, security context as specified, the preset's exclude matches the collector's own log path, tolerations equal Promtail's defaults.
+
 ### Task 6: Preset, checkpoints, security context, tolerations, debug verbosity
 **Rating:** complex
 
@@ -304,7 +314,7 @@ Builder decisions (spec "Left to the builder"), made here: keep `role: node` dis
 - [ ] **Step 2: kind.** `kind create cluster --name logs`; install the chart as in Step 1 with the rendered base. Pods Ready; `kubectl -n monitoring logs ds/opentelemetry-collector-agent | grep -i -e 'read-only file system' -e 'permission denied'` empty.
 - [ ] **Step 3: uid 0 reads (Q17).** The collector image has no shell, so use a debug container: `kubectl -n monitoring debug -it <pod> --image=busybox --target=opentelemetry-collector --profile=general -- sh -c 'ls -ln /var/log/pods | head -3; f=$(find /proc/1/root/var/log/pods -name "*.log" | head -1); head -c1 "$f" >/dev/null && echo READ_OK'`. Expect `READ_OK` and the owner shown.
 - [ ] **Step 4: Journey 10 (kind half).** Run a pod that prints a known string every second for a minute; `kubectl -n monitoring logs ds/opentelemetry-collector-agent --since=2m | grep -c '<known string>'` is 0 and the log shows `basic` summaries (`"resource logs"`); `kubectl top pod -n monitoring` below 512Mi and 250m.
-- [ ] **Step 5: Real metric names.** Port-forward a collector pod's `:8888` and `curl -s localhost:8888/metrics | grep -E '^otelcol_(receiver_accepted_log_records|exporter_send_failed_log_records)'`. Record the exact names (with or without `_total`) in the plan's Evidence, and correct Task 10's test, Task 16's queries and the Global Constraints abort criteria to them before Slices 4 and 6 use them. Delete the cluster.
+- [ ] **Step 5: Real metric names.** From a throwaway pod, `curl -s <collector pod IP>:8888/metrics | grep -E '^otelcol_(receiver_accepted_log_records|exporter_send_failed_log_records)'` (the telemetry endpoint binds the pod IP, so a port-forward does not reach it). Record the exact names (with or without `_total`) in the plan's Evidence, and correct Task 10's test, Task 16's queries and the Global Constraints abort criteria to them before Slices 4 and 6 use them. Delete the cluster.
 
 ### Task 8: Document the contract and the overlay
 **Rating:** routine
@@ -362,7 +372,7 @@ Controller-only: the reference cluster is shared infrastructure. Ask the user be
 
 - [ ] **Step 1: Failing provider tests** (table-driven: provider -> expected bool). Run: FAIL for aws, azure, hetzner.
 - [ ] **Step 2:** Set the field in the three providers. Pass.
-- [ ] **Step 3: Journey test.** Route is read from the live collector ConfigMap in `monitoring` (contains `/proxy/metrics` -> proxy). The subject is the collector DaemonSet's `serviceAccountName`. Secrets: SubjectAccessReview for `get` and `list` on `secrets` answers not allowed. `nodes/proxy`: not allowed on direct, allowed on proxy. Kubelet metrics: a short-lived pod in `monitoring` running as that ServiceAccount curls the route's cAdvisor URL with its token and CA; expects 200 and a `container_cpu_usage_seconds_total` line; then the collector's logs since start have no `Failed to scrape` naming `kubernetes-cadvisor` or `kubernetes-kubelet`. Container logs: from a collector pod's `:8888/metrics` (port-forward), `otelcol_receiver_accepted_log_records{receiver="filelog"}` is above 0 within 2 minutes, and its logs have no `permission denied`. Follow `test_smoke.py`'s docstring style and its polling helpers.
+- [ ] **Step 3: Journey test.** Route is read from the live collector ConfigMap in `monitoring` (contains `/proxy/metrics` -> proxy). The subject is the collector DaemonSet's `serviceAccountName`. Secrets: SubjectAccessReview for `get` and `list` on `secrets` answers not allowed. `nodes/proxy`: not allowed on direct, allowed on proxy. Kubelet metrics: a short-lived pod in `monitoring` running as that ServiceAccount curls the route's cAdvisor URL with its token and CA; expects 200 and a `container_cpu_usage_seconds_total` line; then the collector's logs since start have no `Failed to scrape` naming `kubernetes-cadvisor` or `kubernetes-kubelet`. Container logs: from a short-lived pod curling a collector pod's `<pod IP>:8888/metrics` (the endpoint binds the pod IP, so a port-forward does not reach it; see Task 7 Step 5), `otelcol_receiver_accepted_log_records_total{receiver="filelog"}` is above 0 within 2 minutes, and its logs have no `permission denied`. Follow `test_smoke.py`'s docstring style and its polling helpers.
 - [ ] **Step 4:** `make test-journeys-lib` passes; run the new file against a local kind deploy (`KUBECONFIG=<kind> make test-journeys`, proxy route) and against `$REF_KUBECONFIG` only in Slice 5.
 - [ ] **Step 5: Commit:** `git commit -m "Scrape kubelets directly on AWS, Azure and Hetzner"`
 
@@ -457,7 +467,7 @@ All steps are controller-only and need the user's go-ahead before each change to
 
 **Files:** gitops `apps/pack-values/lgtm-pack.yaml` (`promtail: {enabled: false}` with a comment: keep through 0.4.0 so a rollback to 0.3.2 does not bring Promtail back; remove in a later cleanup)
 
-- [ ] **Step 1: Baseline (30 min before):** Loki received bytes rate, `sum by (reason) (increase(loki_discarded_samples_total[30m]))`, `otelcol_exporter_send_failed_log_records`, collector memory per pod against 512Mi. Start the journey 3 counter pod.
+- [ ] **Step 1: Baseline (30 min before):** Loki received bytes rate, `sum by (reason) (increase(loki_discarded_samples_total[30m]))`, `otelcol_exporter_send_failed_log_records_total`, collector memory per pod against 512Mi. Start the journey 3 counter pod.
 - [ ] **Step 2:** Merge after go-ahead. Promtail pruned; override exporters-only; rollout hook restarts the collector.
 - [ ] **Step 3:** Every 10 minutes for 60 minutes, the same queries. Any abort criterion met: set `promtail.enabled: true`, merge, record what was seen, stop the slice and ask.
 - [ ] **Step 4:** Run the Validation rows and paste evidence (Loki bytes before and after included).
@@ -663,3 +673,8 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 | 2 | 5 | Step 5: the dump test `t.Log`s the proxy render | Prints it to stdout with `fmt.Print` | `t.Log` prefixes every line, which would make the diff against `main`'s file meaningless; reason stated in the test's doc comment | yes (2026-12-21) |
 | 2 | 5 | Step 6: add a pointer line to `AGENTS.md` | Pointer line added, and the existing "Cluster-shaped capabilities flow through `InfraSettings`" bullet also lists `LonghornEnabled`, `KubeletDirectScrape` and links ADR-0026 | Task review finding: AGENTS.md already stated the promoted pattern, so the ADR is linked from the rule rather than duplicated | yes (2026-12-21) |
 | 2 | 3-5 | One commit per task | Committed at the slice checkpoint, per the user's rule to ask before every commit | Same ruling as Slice 1 | yes (2026-12-21) |
+| 3 | - | Slice 3 base: `main` | Stacked on `feat/collector-kubelet-route` (NIC#848) | NIC#848 is open and Task 6's test uses `renderOtelBase` from Slice 2; the Stacked slices rule applies | yes (2026-12-21) |
+| 3 | 7 | Metric names `otelcol_receiver_accepted_log_records`, `otelcol_exporter_send_failed_log_records` (Global Constraints abort criteria, spec Q46, Tasks 10 and 16) | `..._total` forms, as the collector's `:8888` endpoint exposes them | Read from a live collector 0.143.0 on kind (Task 7 Step 5); the spec's abort criteria are unchanged in meaning | yes (2026-12-21) |
+| 3 | 7 | Task 7 commands: `kubectl debug -it`, port-forward to `:8888`, `kubectl top` on bare kind | Debug container run non-interactively with its logs read, listing `/proc/1/root/var/log/pods`; `:8888` curled from a throwaway pod (the endpoint binds the pod IP); metrics-server installed with `--kubelet-insecure-tls` on the throwaway cluster | `-it` printed nothing without a TTY; port-forward cannot reach a pod-IP bind; bare kind has no metrics-server. Plan Step 5 text corrected | yes (2026-12-21) |
+| 3 | 7, 8 | Tasks run one at a time | Task 8 (docs) ran in parallel with Task 7 (evidence only, no file edits) | No shared files; Task 7 tested the same code either way | yes (2026-12-21) |
+| 3 | 6-8 | One commit per task | Committed at the slice checkpoint, per the user's rule to ask before every commit | Same ruling as Slices 1 and 2 | yes (2026-12-21) |
