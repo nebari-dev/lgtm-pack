@@ -28,6 +28,13 @@ jobs:
       - name: Update Helm dependencies
         run: helm dependency update chart
 
+      # The runner's own yq can be older than 4.53.2, which mis-reads `.a[0:2]`.
+      - name: Install yq
+        run: |
+          curl -fsSLo "$RUNNER_TEMP/yq" https://github.com/mikefarah/yq/releases/download/v4.53.3/yq_linux_amd64
+          echo "fa52a4e758c63d38299163fbdd1edfb4c4963247918bf9c1c5d31d84789eded4  $RUNNER_TEMP/yq" | sha256sum -c -
+          sudo install -m 0755 "$RUNNER_TEMP/yq" /usr/local/bin/yq
+
       - name: Run the audit collector against the format's test events
         run: bash chart/tests/audit-collector.sh
 
