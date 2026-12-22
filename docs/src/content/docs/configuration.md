@@ -31,13 +31,14 @@ settings are under `lokiAudit.*`; Grafana gets no data source for it.
 
 | Value | Default | Purpose |
 |---|---|---|
-| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, with `audit.sources` the audit collector, and with `audit.route.hostname` the audit route. |
+| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, the audit dashboard and alert rules, with `audit.sources` the audit collector, and with `audit.route.hostname` the audit route. |
 | `audit.lokiAccess.collector` | pods `app.kubernetes.io/name: audit-collector` of this release | NetworkPolicy peer that may write (port 3100). |
 | `audit.lokiAccess.gateway` | Envoy Gateway's proxies in `envoy-gateway-system` | NetworkPolicy peer that may read (port 3100). |
 | `audit.sources` | `[]` | The applications that may send audit events: `{namespace, app, format, port}` each. With none, the audit collector is not rendered. |
 | `audit.collector.image` | `docker.io/otel/opentelemetry-collector-k8s:0.167.0` | The audit collector's image (`repository`, `tag`). |
 | `audit.collector.resources` | requests 50m CPU and 64Mi, limit 256Mi | The audit collector's container resources. |
 | `audit.collector.initContainers` | `wait-for-network-policy`, busybox `sleep 10` | Run before the collector listens, so its NetworkPolicy applies first. |
+| `audit.collector.metricsScraper` | the pods of NIC's collector in `otelCollectorOverrides.namespace` | NetworkPolicy peer that may scrape the collector's metrics port (8888). |
 | `audit.route.hostname` | unset | The audit route's own hostname. Unset, no route renders. |
 | `audit.route.issuer` | unset | The token issuer, as in the token's `iss`, for example `https://keycloak.example.com/realms/nebari`. Must be https, with no trailing slash. |
 | `audit.route.allowInsecureIssuer` | `false` | Allow an `http://` issuer and JWKS address. Only for keys fetched over a network you trust, such as an in-cluster test Keycloak. |
@@ -53,9 +54,21 @@ pulled by tag from Docker Hub; for a mirrored or air-gapped install, override
 `lokiAudit.singleBinary.initContainers` and `audit.collector.initContainers` (each the whole
 list, with the `image` of that entry pointing at your registry).
 
-To turn it on during an upgrade, use `helm upgrade --reset-then-reuse-values` (or pass
-your values file): with `--reuse-values` the release's old values have none of
-`lokiAudit`'s defaults, and the render fails.
+To turn it on:
+
+1. Set `audit.enabled: true` and list the sources (below), then upgrade with
+   `helm upgrade --reset-then-reuse-values` (or pass your values file): with
+   `--reuse-values` the release's old values have none of `lokiAudit`'s defaults, and the
+   render fails.
+2. Restart Grafana, which reads alert rules only when it starts:
+   `kubectl rollout restart deployment/<release>-grafana`. Without the restart the
+   dashboard appears but no audit alert exists.
+3. Confirm the rules loaded: in Grafana, **Alerting > Alert rules** lists the group
+   `nebari-audit` in the Nebari folder (five rules with a `tapas` source listed, four with only other sources, three with none), or
+   `GET /api/v1/provisioning/alert-rules` as an admin lists the `nebari-audit-*` uids.
+4. Give the alerts somewhere to go: Grafana's default notification policy sends to a
+   default email contact point with no address, so set a contact point and policy
+   (**Alerting > Contact points**) or the alerts show only in Grafana.
 
 ### `audit.sources`: who may send audit events
 
@@ -83,7 +96,10 @@ entries share a port, a port is not from 1024 to 65535 or is the collector's own
 The collector drops an event that breaks one of the format's rules and still answers with
 success. It logs one line per drop naming `debug/<app>.<rule>`, with no field value, and
 counts it as `otelcol_exporter_sent_log_records{exporter="debug/<app>.<rule>"}` on port 8888
-of its pod. An attribute given twice breaks its field's rule, as a list does, and an empty
+of its pod. Its pods are annotated `prometheus.io/scrape`, so NIC's collector scrapes that port
+and sends the counts to Mimir; the collector's NetworkPolicy admits only
+`audit.collector.metricsScraper` to it. If NIC's collector runs under another release name or
+in another mode, set that value to match its pods. An attribute given twice breaks its field's rule, as a list does, and an empty
 optional text field counts as absent. It does not batch or queue, so a sender gets the audit
 Loki's own answer.
 
@@ -167,6 +183,56 @@ itself, and Tapas's time per query below it.
 `agentTokens.services` and `config.audit.read.service`). A token for another audience is
 answered 403, the same answer as a token outside the group, so when the two differ every
 auditor is told they are not one. Only then check the person's groups.
+
+### The audit dashboard and alerts
+
+With `audit.enabled`, Grafana gets the dashboard **Nebari Audit Export** and the audit
+alert rules, both in the Nebari folder. They read Mimir only: the metrics Tapas sends through NIC's
+collector (`tapas_audit_*`) and the audit collector's own counts. Grafana gets no data source
+for the audit Loki.
+
+| Alert | Fires when | What to do |
+|---|---|---|
+| Audit events are not being sent | the oldest event waiting in Tapas has waited over 3 minutes, for 5 minutes (within 10 minutes of it being written) | check the audit collector and the audit Loki, then run `javo audit set-aside list` in the Tapas pod |
+| Audit events are set aside | Tapas has set aside any event the audit log refused | run `javo audit set-aside list`, then retry or discard |
+| Audit events were rejected | the audit collector dropped an event that breaks a rule of the format, in the last 5 minutes | read the collector's log line for the rule (`kubectl logs`, the command is in the alert), then fix the sender |
+| Tapas audit export metrics are missing (with a `tapas` source listed) | Mimir has had no `tapas_audit_export_oldest_age` sample for 5 minutes, for 1 minute | check that Tapas runs, that its audit export is on, and that its `OTEL_*` settings send metrics to NIC's collector |
+| Audit collector metrics are missing (with a source listed) | Mimir has had none of the audit collector's own series for 5 minutes, for 1 minute | check that the audit collector runs, and that NIC's collector pods match `audit.collector.metricsScraper` and scrape annotated pods |
+
+The first three read no data as nothing to report: a quiet export, or nothing rejected since
+the collector started. After a gap in the collector's metrics (Mimir or the scrape was down) the
+rejects rule does not alert again on old rejects, but it also misses rejects from during the
+gap, unless the collector started in the last 10 minutes: after an outage, check the
+collector's log. The two absence rules cover the paths themselves, so a Tapas that
+stopped reporting or a collector nobody scrapes is an alert, within 7 minutes of the last
+sample. The Tapas one renders only with a source whose `app` is `tapas`, and the collector
+one with any source: without a source nothing sends, and a deployment that does not list
+Tapas would otherwise get the Tapas alert forever. The audit
+collector's own series carry the job `<namespace>/nebari-audit-collector`: its `service.name`, after
+the pod's namespace, which NIC's collector adds. The rules and the dashboard match it with or
+without the namespace. The absence rule sees the collector as a whole: one of
+several collector pods that stops is not caught while the others report. The rules use the
+names Mimir gives these metrics with its default OTLP settings (no unit or `_total` suffix);
+a Mimir set to add suffixes would leave them with no data, and the absence rules would fire.
+
+Grafana reads alert rule files when it starts. An init container copies them in before Grafana
+starts, without signing in, so they still load after an admin changes the password in the UI.
+After you turn `audit.enabled` on, or upgrade to a chart with changed rules, restart Grafana
+(`kubectl rollout restart deployment/<release>-grafana`) to load them. The dashboard needs no
+restart. Turning `audit.enabled` off removes the rule files, but rules Grafana has already
+loaded stay in its database, and as provisioned rules neither the UI nor the API deletes them.
+To remove them, add a ConfigMap labelled `grafana_alert: "1"` in Grafana's namespace whose
+file lists them under `deleteRules`, restart Grafana, then delete that ConfigMap:
+
+```yaml
+apiVersion: 1
+deleteRules:
+  - {orgId: 1, uid: nebari-audit-oldest-waiting}
+  - {orgId: 1, uid: nebari-audit-set-aside}
+  - {orgId: 1, uid: nebari-audit-rejects}
+  - {orgId: 1, uid: nebari-audit-tapas-metrics-missing}
+  - {orgId: 1, uid: nebari-audit-collector-metrics-missing}
+```
 
 ## `mimir` — monolithic Mimir
 
@@ -256,6 +322,7 @@ These are chart defaults you may want to know about before overriding them.
 | `grafana.lifecycleHooks.postStart` | replaces `admin` | Stops Grafana databases from older versions accepting the password `admin`. |
 | `grafana.rbac.create` | `false` | The subchart's role can read every Secret in the cluster. This chart grants read access to ConfigMaps only. See [`rbac`](#rbac-grafana-and-promtail-permissions). |
 | `grafana.sidecar.*.resource` | `configmap` | Grafana has no permission to read Secrets. |
+| `grafana.sidecar.alerts.enabled`, `initAlerts` | `true`, `true` | Loads alert rule ConfigMaps (label `grafana_alert`) once, before Grafana starts, without the admin password. A rule change takes effect when Grafana restarts. |
 | `grafana.sidecar.datasources.enabled` | `true` | Picks up the chart's datasource ConfigMap. |
 | `grafana.sidecar.datasources.initDatasources` | `true` | Loads datasources before Grafana starts, as a native sidecar (Kubernetes 1.29+). |
 | `grafana.sidecar.dashboards.skipReload` | `true` | Grafana polls for dashboards every 30s, so the sidecar does not need the admin password. |

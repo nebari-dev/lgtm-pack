@@ -246,7 +246,15 @@ grafana:
     # Watch ConfigMaps only, on every sidecar including those off by default:
     # Grafana has no permission to read Secrets. To use a password in a
     # datasource, see the Dashboards page in docs/.
+    # Alert rules are files that Grafana reads when it starts, so the sidecar
+    # copies them in as an init container, before Grafana starts, and calls no
+    # API: rules still load after an admin changes the password in the UI.
+    # A rule change, or turning audit.enabled on, takes effect when Grafana
+    # next restarts. With audit.enabled off, no ConfigMap carries the label and
+    # nothing is loaded.
     alerts:
+      enabled: true
+      initAlerts: true
       resource: configmap
     notifiers:
       resource: configmap
@@ -499,6 +507,22 @@ audit:
             memory: 8Mi
           limits:
             memory: 16Mi
+    # Who its NetworkPolicy admits to its own metrics port (8888): the reject
+    # counts and failed sends behind the audit dashboard and alerts. Its pods
+    # are annotated prometheus.io/scrape, which NIC's collector scrapes and
+    # sends to Mimir. A NetworkPolicy peer, passed through tpl. The default
+    # matches the pods of NIC's collector (the opentelemetry-collector chart,
+    # release opentelemetry-collector, daemonset mode) in
+    # otelCollectorOverrides.namespace.
+    metricsScraper:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: "{{ .Values.otelCollectorOverrides.namespace }}"
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: opentelemetry-collector
+          app.kubernetes.io/instance: opentelemetry-collector
+          component: agent-collector
   # The audit route (templates/audit/route.yaml): the only way to read the audit
   # Loki from outside the cluster. An Envoy Gateway HTTPRoute on a hostname of
   # its own forwards GET /loki/api/v1/query_range, and nothing else, to the
