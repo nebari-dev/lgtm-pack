@@ -92,34 +92,23 @@ jobs:
       - name: Update Helm dependencies
         run: helm dependency update chart
 
-      - name: Stage stub OTel DaemonSet (mimics NIC's collector in the cluster)
+      # NIC's collector as the cluster runs it: the chart version and values in
+      # dev/nic-collector, written by scripts/regenerate-nic-collector-fixture.sh.
+      # The overrides ConfigMap does not exist yet, so it starts on NIC's own
+      # config until the chart's post-install Job rolls it.
+      - name: Install NIC's OTel collector
         run: |
-          set -e
-          kubectl create namespace monitoring
-          # Stub DaemonSet so the post-install Job's `rollout restart` and
-          # `rollout status` have something to act on. Uses pause image (tiny,
-          # always available). We do NOT stub NIC's ConfigMap anymore — this
-          # chart no longer touches it; it just renders its own override CM.
-          cat <<'EOF' | kubectl apply -f -
-          apiVersion: apps/v1
-          kind: DaemonSet
-          metadata:
-            name: opentelemetry-collector-agent
-            namespace: monitoring
-          spec:
-            selector:
-              matchLabels:
-                app: stub-otel
-            template:
-              metadata:
-                labels:
-                  app: stub-otel
-              spec:
-                containers:
-                  - name: pause
-                    image: registry.k8s.io/pause:3.9
-          EOF
-          kubectl -n monitoring rollout status daemonset/opentelemetry-collector-agent --timeout=2m
+          set -eu
+          source dev/nic-collector/source.env
+          helm install opentelemetry-collector opentelemetry-collector \
+            --repo https://open-telemetry.github.io/opentelemetry-helm-charts \
+            --version "$COLLECTOR_CHART_VERSION" \
+            --namespace monitoring --create-namespace \
+            -f dev/nic-collector/values-local.yaml \
+            --wait --timeout 5m
+          # --wait accepts a DaemonSet with one unavailable pod, which is all of
+          # them on a one-node cluster.
+          kubectl -n monitoring rollout status daemonset/opentelemetry-collector-agent --timeout=5m
 
       - name: Deploy chart
         run: |
@@ -165,10 +154,9 @@ jobs:
       - name: Verify rollout Job ran successfully
         run: |
           set -e
-          # The post-install Job rolls the stub DaemonSet. With pause as the
-          # container, rollout completes immediately. We just confirm the Job
-          # reached completion (it's cleaned up by hook-succeeded, so check
-          # the DaemonSet's revision history instead).
+          # The post-install Job rolls the collector's DaemonSet. We just confirm
+          # the Job reached completion (it's cleaned up by hook-succeeded, so
+          # check the DaemonSet's revision history instead).
           revision=$(kubectl -n monitoring get daemonset opentelemetry-collector-agent \
             -o jsonpath='{.metadata.annotations.deprecated\.daemonset\.template\.generation}')
           if [ "${revision:-1}" = "1" ]; then
@@ -340,6 +328,105 @@ jobs:
             exit 1
           fi
 
+      # These run after the Grafana tests, one of which only works in the first
+      # five minutes after Grafana starts.
+      #
+      # Shell functions for the three log shipping steps below. The queries also
+      # select the marker pod: Loki logs the queries it runs, so a retried query
+      # over the whole namespace would count Loki's own line.
+      - name: Write the marker line helpers
+        run: |
+          cat > "$RUNNER_TEMP/marker.sh" <<'EOF'
+          LOKI=http://localhost:3101
+
+          forward_loki() {
+            kubectl rollout status statefulset/lgtm-pack-loki --timeout=5m
+            kubectl port-forward svc/lgtm-pack-loki 3101:3100 >/dev/null &
+            PF_PID=$!
+            trap 'kill "$PF_PID" 2>/dev/null || true' EXIT
+            timeout 60 bash -c "until curl -sf -o /dev/null $LOKI/ready; do sleep 1; done"
+          }
+
+          # Starts pod $1, which logs a new marker line once, and sets MARKER.
+          log_marker() {
+            MARKER="marker-$(cat /proc/sys/kernel/random/uuid)"
+            kubectl run "$1" --namespace default --image=busybox:1.37 --restart=Never -- \
+              sh -c "echo $MARKER; sleep 3600"
+            kubectl wait "pod/$1" --namespace default --for=condition=ready --timeout=2m
+          }
+
+          # Prints how many lines of the last 10 minutes match the LogQL in $1.
+          # A failed or unreadable query is an error, never a count of 0.
+          loki_count() {
+            local body
+            body="$(curl -sS --fail-with-body --max-time 30 -G "$LOKI/loki/api/v1/query" \
+              --data-urlencode "query=sum(count_over_time($1 [10m]))")" \
+              || { echo "FAIL: query $1: ${body}" >&2; return 1; }
+            [ -n "$body" ] || { echo "FAIL: query $1: empty response" >&2; return 1; }
+            jq -er 'if .status == "success" and .data.resultType == "vector"
+              then .data.result[0].value[1] // "0"
+              else error("unexpected response") end' <<<"$body" \
+              || { echo "FAIL: query $1: ${body}" >&2; return 1; }
+          }
+
+          expect_count() {
+            local n
+            n="$(loki_count "$2")" || return 1
+            if [ "$n" != "$1" ]; then
+              echo "FAIL: $2 matched ${n} lines, expected $1"
+              return 1
+            fi
+            echo "OK: $2 matched ${n} lines"
+          }
+
+          # Waits for the line to arrive, then for a late second copy. A failed
+          # query is retried while waiting; expect_count then fails on it.
+          expect_once() {
+            local n
+            for _ in $(seq 1 60); do
+              n="$(loki_count "$1")" || n=0
+              [ "$n" = 0 ] || break
+              sleep 2
+            done
+            expect_count 1 "$1" || return 1
+            sleep 30
+            expect_count 1 "$1"
+          }
+          EOF
+
+      # Chart defaults: Promtail ships container logs, and the collector's logs
+      # receivers are pinned to otlp.
+      - name: Test that a log line reaches Loki once through Promtail
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/marker.sh"
+          kubectl rollout status daemonset/lgtm-pack-promtail --timeout=5m
+          forward_loki
+          log_marker marker
+          expect_once "{namespace=\"default\", pod=\"marker\"} |= \"$MARKER\""
+          expect_count 0 "{k8s_namespace_name=\"default\", k8s_pod_name=\"marker\"} |= \"$MARKER\""
+
+      - name: Test that a log line reaches Loki once through the collector
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/marker.sh"
+          helm upgrade lgtm-pack chart --namespace default --reuse-values \
+            --set promtail.enabled=false --timeout 10m
+          kubectl wait pod -l app.kubernetes.io/name=promtail --for=delete --timeout=2m
+          forward_loki
+          log_marker marker2
+          expect_once "{k8s_namespace_name=\"default\", k8s_pod_name=\"marker2\"} |= \"$MARKER\""
+          expect_count 0 "{namespace=\"default\", pod=\"marker2\"} |= \"$MARKER\""
+
+      # The first query shows that the label the second one relies on exists.
+      - name: Test that the collector does not ship its own logs
+        run: |
+          set -euo pipefail
+          source "$RUNNER_TEMP/marker.sh"
+          forward_loki
+          expect_count 1 '{k8s_container_name="marker2"}'
+          expect_count 0 '{k8s_container_name="opentelemetry-collector"}'
+
       - name: Wait for Mimir
         run: |
           if [ "${{ matrix.mimir-mode }}" = "distributed" ]; then
@@ -430,6 +517,10 @@ jobs:
           kubectl logs -l app.kubernetes.io/component=mimir --tail=100 2>/dev/null || true
           echo "=== MinIO logs ==="
           kubectl logs -l app=minio,release=lgtm-pack --tail=50 2>/dev/null || true
+          echo "=== OTel collector logs ==="
+          kubectl -n monitoring logs -l app.kubernetes.io/name=opentelemetry-collector --tail=100 2>/dev/null || true
+          echo "=== Promtail logs ==="
+          kubectl logs -l app.kubernetes.io/name=promtail --tail=100 2>/dev/null || true
           echo "=== All pods ==="
           kubectl get pods -o wide
           echo "=== Events ==="
