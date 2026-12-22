@@ -13,12 +13,37 @@ subchart's own documentation.
 |---|---|---|---|
 | `grafana.*` | grafana-community/grafana | 15.5.0 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana) |
 | `loki.*` | grafana-community/loki | 22.6.0 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
+| `lokiAudit.*` | grafana-community/loki (the audit Loki, with `audit.enabled`) | 22.5.0, image pinned to the shared Loki's (3.7.11) | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
 | `tempo.*` | grafana-community/tempo | 3.2.2 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/tempo) |
 | `mimir-distributed.*` | grafana/mimir-distributed | 6.2.3 | [values](https://github.com/grafana/mimir/tree/main/operations/helm/charts/mimir-distributed) |
 | `promtail.*` | grafana/promtail | 6.17.1 | [values](https://github.com/grafana/helm-charts/tree/main/charts/promtail) |
 | `kube-state-metrics.*` | prometheus-community/kube-state-metrics | 9.2.0 | [values](https://github.com/prometheus-community/helm-charts/tree/main/charts/kube-state-metrics) |
 | `prometheus-node-exporter.*` | prometheus-community/prometheus-node-exporter | 6.0.1 | [values](https://github.com/prometheus-community/helm-charts/tree/main/charts/prometheus-node-exporter) |
 | `mimir.*` | *this chart* | — | monolithic mode, below |
+
+## `audit`: the audit Loki
+
+Off by default. With `audit.enabled: true` the chart deploys a second single-binary Loki
+that holds only audit events: a year of retention, no deletion on request, a persistent
+volume it cannot render without, and a NetworkPolicy that admits only the audit collector
+(`audit.lokiAccess.collector`) and the gateway's proxy (`audit.lokiAccess.gateway`). Its
+settings are under `lokiAudit.*`; Grafana gets no data source for it.
+
+| Value | Default | Purpose |
+|---|---|---|
+| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy. |
+| `audit.lokiAccess.collector` | pods `app.kubernetes.io/name: audit-collector` of this release | NetworkPolicy peer that may write (port 3100). |
+| `audit.lokiAccess.gateway` | Envoy Gateway's proxies in `envoy-gateway-system` | NetworkPolicy peer that may read (port 3100). |
+
+The audit Loki's pod first waits in the init container `wait-for-network-policy`, so its
+NetworkPolicy applies before Loki listens. Its image is `docker.io/library/busybox:1.37.0`,
+pulled by tag from Docker Hub; for a mirrored or air-gapped install, override
+`lokiAudit.singleBinary.initContainers` (the whole list, with the `image` of that entry
+pointing at your registry).
+
+To turn it on during an upgrade, use `helm upgrade --reset-then-reuse-values` (or pass
+your values file): with `--reuse-values` the release's old values have none of
+`lokiAudit`'s defaults, and the render fails.
 
 ## `mimir` — monolithic Mimir
 
