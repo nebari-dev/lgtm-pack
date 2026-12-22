@@ -8,7 +8,7 @@
 # - tilt up starts the dev loop with UI at http://localhost:10350
 up:
 	ctlptl apply -f ctlptl-config.yaml
-	@pgrep -f "tilt up" >/dev/null && echo "Tilt already running at http://localhost:10350" || tilt up
+	@pgrep -x tilt >/dev/null && echo "Tilt already running at http://localhost:10350" || tilt up
 
 # Tear down local development environment
 down:

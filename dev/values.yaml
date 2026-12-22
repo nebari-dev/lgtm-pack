@@ -8,3 +8,6 @@ nebariapp:
 grafana:
   # Fixed so the login survives Tilt re-rendering the chart on every save.
   adminPassword: local-dev-only
+  # No Keycloak locally, so the OIDC client Secret this reads never exists and
+  # Grafana could not start.
+  envValueFrom: null
