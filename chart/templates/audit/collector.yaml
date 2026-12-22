@@ -1,4 +1,8 @@
-{{- if and (include "nebari-lgtm-pack.audit.enabled" .) .Values.audit.sources }}
+{{- $v1 := list }}
+{{- range ((.Values.audit | default dict).sources | default list) }}
+{{- if ne (toString .format) "keycloak" }}{{ $v1 = append $v1 . }}{{ end }}
+{{- end }}
+{{- if and (include "nebari-lgtm-pack.audit.enabled" .) $v1 }}
 {{- include "nebari-lgtm-pack.audit.validate" . }}
 {{- $name := include "nebari-lgtm-pack.audit.collector.fullname" . }}
 {{- $collector := .Values.audit.collector }}
@@ -38,7 +42,7 @@ spec:
   selector:
     {{- include "nebari-lgtm-pack.audit.collector.selectorLabels" . | nindent 4 }}
   ports:
-    {{- range .Values.audit.sources }}
+    {{- range $v1 }}
     - name: otlp-{{ int .port }}
       port: {{ int .port }}
       targetPort: {{ int .port }}
@@ -92,7 +96,7 @@ spec:
               drop:
                 - ALL
           ports:
-            {{- range .Values.audit.sources }}
+            {{- range $v1 }}
             - name: otlp-{{ int .port }}
               containerPort: {{ int .port }}
               protocol: TCP

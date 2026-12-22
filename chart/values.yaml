@@ -451,6 +451,13 @@ audit:
         matchLabels:
           app.kubernetes.io/name: audit-collector
           app.kubernetes.io/instance: "{{ .Release.Name }}"
+    # The Keycloak reader, which writes; admitted only with a format keycloak
+    # source.
+    keycloakReader:
+      podSelector:
+        matchLabels:
+          app.kubernetes.io/name: audit-keycloak-reader
+          app.kubernetes.io/instance: "{{ .Release.Name }}"
     # The gateway's proxy, which reads through the audit route. The default
     # matches Envoy Gateway's proxies in its default namespace.
     gateway:
@@ -470,7 +477,64 @@ audit:
   # reach that port. Every event that arrives there gets app as its name,
   # whatever the sender says. The application sends to
   # http://<release>-audit-collector.<release namespace>:<port>/v1/logs.
-  # With no entry, the audit collector is not rendered.
+  #
+  # Keycloak is listed as
+  #   - namespace: the namespace Keycloak runs in
+  #     app: its name in the audit log
+  #     format: keycloak
+  #     pod: the start of Keycloak's pod names (default keycloak-keycloakx-,
+  #       NIC's Keycloak: the keycloakx chart as release keycloak)
+  #     container: Keycloak's container (default keycloak)
+  # with no port. The Keycloak reader (keycloakReader below), a DaemonSet of
+  # its own apart from the collector, reads on each node the logs of that
+  # container only, in those pods of that namespace only: not a sidecar's, nor
+  # those of a pod with another name. Whoever may create pods in Keycloak's
+  # namespace can still write events, from a pod with the same name prefix and
+  # container name: keep that right to those who run Keycloak. It takes
+  # Keycloak's event lines (sign-in, failed sign-in, sign-out and admin
+  # events), applies the same rules as the collector, and stores them without
+  # username or email in the audit Loki. If no reader finds such a log (a wrong
+  # namespace, pod or container, or files the node does not let it open),
+  # nebari-audit-keycloak-no-log fires.
+  # Its pods mount the node's /var/log/pods read-only, keep their place under
+  # keycloakReader.positionHostPath, and run as root, with no capability, to
+  # read the log files; it listens on no port but its metrics and health.
+  # Pod Security Admission: a hostPath volume is allowed only at the
+  # privileged level, which is set on a whole namespace. Once a keycloak
+  # source is listed, the release namespace (and so every pod in it: Grafana,
+  # Mimir, both Lokis, the collector) must be labelled
+  # pod-security.kubernetes.io/enforce: privileged. If it enforces baseline or
+  # restricted instead, the DaemonSet is refused its pods: no Keycloak event
+  # is read, and nebari-audit-keycloak-metrics-missing fires. Nothing
+  # else stops: the collector, Tapas's events and the rest of the release run
+  # as before. Keycloak must log its successful events at info, which is
+  # not its default: set
+  # KC_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SUCCESS_LEVEL=info on it. A line of
+  # the logger org.keycloak.events in a format the reader does not know is
+  # counted as a reject (rule keycloak.unparsed), not dropped unseen.
+  # A Keycloak event is lost, and Keycloak keeps no copy, when the audit Loki
+  # refuses it for good (counted and alerted), when the kubelet rotates and
+  # compresses its line away while the audit Loki is down, when a Keycloak pod
+  # is removed before the reader has read its log (the kubelet deletes the
+  # pod's log folder with it, so a Keycloak rollout while the audit Loki is
+  # down can lose what waits), or when this node's reader is more than the
+  # audit Loki's out-of-order window (half of lokiAudit's max_chunk_age: 24h)
+  # behind another node's for the same app, as after a long outage of one node
+  # with Keycloak on several: the audit Loki refuses those with a 400 (counted
+  # and alerted). It can refuse the older lines of one node's backlog too, when
+  # that is in several files (the current log and a rotated one, or a previous
+  # container's) with lines further apart than that window, as the reader reads
+  # them at the same time: so nebari-audit-keycloak-dropped can fire once when
+  # the source is first listed.
+  # nebari-audit-keycloak-stuck fires 6 to 8 minutes after the reader stops
+  # getting through, and with the kubelet's defaults a waiting line is rotated
+  # away after 10 to 20 MiB more of Keycloak's log. From about 40 log lines a
+  # second (every line of Keycloak's log counts) that is before the alert:
+  # raise the kubelet's containerLogMaxSize on Keycloak's nodes. List it only
+  # once Grafana sign-in is restricted (nebari-dev/lgtm-pack#41): the raw
+  # lines, with usernames, also reach the shared Loki.
+  # With no v1 entry, the audit collector is not rendered; with no keycloak
+  # entry, the Keycloak reader is not.
   sources: []
   # The audit collector (templates/audit/collector.yaml), a DaemonSet that
   # takes events from the sources, drops what breaks the format's rules, and
@@ -571,6 +635,43 @@ audit:
       name: nebari-gateway
       namespace: envoy-gateway-system
       sectionName: https
+  # The Keycloak reader (templates/audit/keycloak-reader.yaml), rendered only
+  # with a format keycloak source: a DaemonSet that reads Keycloak's event
+  # lines on each node and sends the events to the audit Loki. It runs
+  # collector.image and is scraped as the collector is (collector.metricsScraper,
+  # prometheus.io/scrape), with service.name nebari-audit-keycloak-reader.
+  keycloakReader:
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    # The folder on each node where the reader keeps its place in Keycloak's
+    # logs, so that a restart neither repeats nor skips a line. The chart uses
+    # <this>/<release namespace>/<release>. An absolute path with no . or ..
+    # part; the reader writes there as root.
+    positionHostPath: /var/lib/nebari-audit-keycloak-reader
+    # Where it runs. A DaemonSet reads only the logs of its own node, so it
+    # must run on every node Keycloak can run on: give it the tolerations
+    # (and any nodeSelector or affinity) Keycloak's pods have. Empty by
+    # default, as NIC's Keycloak has none.
+    tolerations: []
+    nodeSelector: {}
+    affinity: {}
+    # Where its NetworkPolicy lets it look up names (it may reach only these
+    # and the audit Loki). A cluster whose pods resolve through another DNS,
+    # such as NodeLocal DNSCache (a link-local address on each node), must set
+    # it, or the reader cannot reach the audit Loki: it then keeps retrying,
+    # and nebari-audit-keycloak-stuck fires. A NetworkPolicy peer; the default
+    # is the cluster's DNS pods, labelled k8s-app: kube-dns, in kube-system.
+    dns:
+      namespaceSelector:
+        matchLabels:
+          kubernetes.io/metadata.name: kube-system
+      podSelector:
+        matchLabels:
+          k8s-app: kube-dns
 
 # All values under this key are passed to the audit Loki, the same loki
 # subchart as above under another name. Rendered only with audit.enabled.

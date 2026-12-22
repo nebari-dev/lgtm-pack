@@ -26,19 +26,24 @@ subchart's own documentation.
 Off by default. With `audit.enabled: true` the chart deploys a second single-binary Loki
 that holds only audit events: a year of retention, no deletion on request, a persistent
 volume it cannot render without, and a NetworkPolicy that admits only the audit collector
-(`audit.lokiAccess.collector`) and the gateway's proxy (`audit.lokiAccess.gateway`). Its
-settings are under `lokiAudit.*`; Grafana gets no data source for it.
+(`audit.lokiAccess.collector`), the gateway's proxy (`audit.lokiAccess.gateway`) and, with a
+`keycloak` source, the Keycloak reader (`audit.lokiAccess.keycloakReader`). Its settings are under `lokiAudit.*`; Grafana gets no data source for it.
 
 | Value | Default | Purpose |
 |---|---|---|
-| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, the audit dashboard and alert rules, with `audit.sources` the audit collector, and with `audit.route.hostname` the audit route. |
+| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, the audit dashboard and alert rules, with `audit.sources` the audit collector (a `v1` source) and the Keycloak reader (a `keycloak` source), and with `audit.route.hostname` the audit route. |
 | `audit.lokiAccess.collector` | pods `app.kubernetes.io/name: audit-collector` of this release | NetworkPolicy peer that may write (port 3100). |
 | `audit.lokiAccess.gateway` | Envoy Gateway's proxies in `envoy-gateway-system` | NetworkPolicy peer that may read (port 3100). |
-| `audit.sources` | `[]` | The applications that may send audit events: `{namespace, app, format, port}` each. With none, the audit collector is not rendered. |
-| `audit.collector.image` | `docker.io/otel/opentelemetry-collector-k8s:0.167.0` | The audit collector's image (`repository`, `tag`). |
+| `audit.lokiAccess.keycloakReader` | pods `app.kubernetes.io/name: audit-keycloak-reader` of this release | NetworkPolicy peer that may write (port 3100), only with a `keycloak` source. |
+| `audit.sources` | `[]` | Where audit events come from: `{namespace, app, format: v1, port}` for an application that sends them, `{namespace, app, format: keycloak, pod, container}` for Keycloak. Without a `v1` source the audit collector is not rendered, without a `keycloak` source the Keycloak reader is not. |
+| `audit.collector.image` | `docker.io/otel/opentelemetry-collector-k8s:0.167.0` | The image of the audit collector and the Keycloak reader (`repository`, `tag`). |
 | `audit.collector.resources` | requests 50m CPU and 64Mi, limit 256Mi | The audit collector's container resources. |
 | `audit.collector.initContainers` | `wait-for-network-policy`, busybox `sleep 10` | Run before the collector listens, so its NetworkPolicy applies first. |
-| `audit.collector.metricsScraper` | the pods of NIC's collector in `otelCollectorOverrides.namespace` | NetworkPolicy peer that may scrape the collector's metrics port (8888). |
+| `audit.collector.metricsScraper` | the pods of NIC's collector in `otelCollectorOverrides.namespace` | NetworkPolicy peer that may scrape the metrics port (8888) of the collector and the Keycloak reader. |
+| `audit.keycloakReader.resources` | requests 50m CPU and 64Mi, limit 256Mi | The Keycloak reader's container resources. |
+| `audit.keycloakReader.positionHostPath` | `/var/lib/nebari-audit-keycloak-reader` | Folder on each node where the reader keeps its place in Keycloak's logs. |
+| `audit.keycloakReader.tolerations`, `nodeSelector`, `affinity` | empty | Where the reader runs: it must run on every node Keycloak can run on. |
+| `audit.keycloakReader.dns` | the `k8s-app: kube-dns` pods in `kube-system` | NetworkPolicy peer the reader may look up names at (port 53). |
 | `audit.route.hostname` | unset | The audit route's own hostname. Unset, no route renders. |
 | `audit.route.issuer` | unset | The token issuer, as in the token's `iss`, for example `https://keycloak.example.com/realms/nebari`. Must be https, with no trailing slash. |
 | `audit.route.allowInsecureIssuer` | `false` | Allow an `http://` issuer and JWKS address. Only for keys fetched over a network you trust, such as an in-cluster test Keycloak. |
@@ -60,11 +65,12 @@ To turn it on:
    `helm upgrade --reset-then-reuse-values` (or pass your values file): with
    `--reuse-values` the release's old values have none of `lokiAudit`'s defaults, and the
    render fails.
-2. Restart Grafana, which reads alert rules only when it starts:
+2. Restart Grafana, now and after each later change of `audit.sources` that adds or removes
+   alert rules: it reads them only when it starts, and an upgrade does not restart it:
    `kubectl rollout restart deployment/<release>-grafana`. Without the restart the
    dashboard appears but no audit alert exists.
 3. Confirm the rules loaded: in Grafana, **Alerting > Alert rules** lists the group
-   `nebari-audit` in the Nebari folder (five rules with a `tapas` source listed, four with only other sources, three with none), or
+   `nebari-audit` in the Nebari folder (five rules with a `tapas` source listed, four with only other `v1` sources, three with none, and five more with a `keycloak` source), or
    `GET /api/v1/provisioning/alert-rules` as an admin lists the `nebari-audit-*` uids.
 4. Give the alerts somewhere to go: Grafana's default notification policy sends to a
    default email contact point with no address, so set a contact point and policy
@@ -72,7 +78,7 @@ To turn it on:
 
 ### `audit.sources`: who may send audit events
 
-Each entry gives one application its own port on the audit collector, a DaemonSet with the
+An entry with `format: keycloak` is Keycloak, [below](#keycloak-as-a-source). Each `v1` entry gives one application its own port on the audit collector, a DaemonSet with the
 Service `<release>-audit-collector`. Only pods in the entry's namespace may reach that port,
 and every event that arrives there gets the entry's `app` as its name, whatever the sender
 says. The application sends events in the
@@ -91,7 +97,7 @@ audit:
 
 The render fails when an `app` or `namespace` is not a DNS label, an `app` is listed twice, two
 entries share a port, a port is not from 1024 to 65535 or is the collector's own 8888 or
-13133, or a `format` is not `v1` (Keycloak's events come in a later version).
+13133, or a `format` is neither `v1` nor `keycloak`.
 
 The collector drops an event that breaks one of the format's rules and still answers with
 success. It logs one line per drop naming `debug/<app>.<rule>`, with no field value, and
@@ -184,12 +190,86 @@ itself, and Tapas's time per query below it.
 answered 403, the same answer as a token outside the group, so when the two differ every
 auditor is told they are not one. Only then check the person's groups.
 
+### Keycloak as a source
+
+Restrict who can sign in to Grafana first
+([lgtm-pack#41](https://github.com/nebari-dev/lgtm-pack/issues/41)): Keycloak's raw log lines,
+with usernames, also reach the shared Loki, which Grafana's users can query.
+
+```yaml
+audit:
+  enabled: true
+  sources:
+    - namespace: keycloak          # where Keycloak runs
+      app: keycloak                # its name in the audit log
+      format: keycloak             # Keycloak's event log lines; takes no port
+      pod: keycloak-keycloakx-     # the start of its pod names (this is the default)
+      container: keycloak          # its container (this is the default)
+```
+
+The Keycloak reader, the DaemonSet `<release>-audit-keycloak-reader`, reads that container's log
+on each node and writes to the audit Loki. It stores sign-ins, failed sign-ins, sign-outs and
+admin events: the time, the action, the result and error code, the person's Keycloak ID, the
+client or the resource changed, and the IP address. It leaves out usernames, emails, session
+and token IDs, and every other kind of event. Keycloak must log its successful events at info
+level, in its default console format: a line of its event logger in another format is counted
+as a reject.
+
+The render fails when a `keycloak` entry has a `port`, two of them name one `namespace`, `pod` is
+not the start of a pod name, `container` is not a DNS label,
+`audit.keycloakReader.positionHostPath` is not an absolute path or has a `.`, `..` or empty part, a
+trailing slash, a `:` or a `,`, or when `audit.lokiAccess.keycloakReader`,
+`audit.collector.metricsScraper` or `audit.collector.initContainers` is empty (the last two also
+with only a `keycloak` source).
+
+After you add the source and upgrade, restart Grafana
+(`kubectl rollout restart deployment/<release>-grafana`). Until then none of the five Keycloak
+alerts below exists.
+
+Before you list it:
+
+- **Successful events:** Keycloak logs them at debug by default, so without this only failed
+  sign-ins are stored. Set `KC_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SUCCESS_LEVEL=info` in the
+  environment of Keycloak's container. On a NIC cluster there is no option for it yet
+  (nebari-dev/nebari-infrastructure-core#819).
+- **Pod Security:** the reader runs as root and mounts the node's `/var/log/pods` read-only. The
+  whole release namespace must be labelled `pod-security.kubernetes.io/enforce: privileged`. At
+  `baseline` or `restricted` the reader gets no pods, and nothing else is affected.
+- **Nodes:** give the reader the tolerations (and any node selector or affinity) of Keycloak's pods.
+  With Keycloak on several nodes, no alert fires when one node's reader is down while another's
+  works. Check with `kubectl get daemonset <release>-audit-keycloak-reader -n <release namespace>`
+  that READY equals DESIRED, and with `kubectl get pods -A -o wide` that a reader runs on each of
+  Keycloak's nodes: DESIRED leaves out a node whose taint the reader does not tolerate.
+- **DNS:** if pods resolve names through something other than the `kube-dns` pods, such as
+  NodeLocal DNSCache, set `audit.keycloakReader.dns`, or the reader cannot reach the audit Loki.
+- **Keycloak's namespace:** whoever may create pods there can write audit events, from a pod with
+  the same name prefix and container name.
+
+The reader keeps its place over a restart, and retries with no time limit while the audit Loki is
+down. Keycloak keeps no copy of its events, so one is lost when:
+
+- the audit Loki refuses it for good (HTTP 400, for example);
+- the audit Loki is down until the kubelet rotates the line away: by default after 10 to 20 MiB
+  more of Keycloak's log. From about 40 log lines a second that is before the alert fires; raise
+  the kubelet's `containerLogMaxSize` on Keycloak's nodes;
+- a Keycloak pod is removed before the reader has read its log, since its log folder goes with
+  it: avoid a Keycloak rollout while the audit Loki is down;
+- Keycloak runs on several nodes and one node's reader falls more than 24 hours behind another's:
+  the audit Loki refuses that backlog;
+- one node's backlog is in several files (the current log and a rotated one, or that of a previous
+  container) with lines more than 24 hours apart: the reader reads them at the same time, and the
+  audit Loki can refuse the older ones. So the alert "Keycloak audit events were dropped" can fire
+  once when you first list the source, for events from before that.
+
+`chart/tests/audit-keycloak.sh` runs the rendered reader in Docker on Keycloak's log lines, through
+a restart, an outage and refusals.
+
 ### The audit dashboard and alerts
 
 With `audit.enabled`, Grafana gets the dashboard **Nebari Audit Export** and the audit
 alert rules, both in the Nebari folder. They read Mimir only: the metrics Tapas sends through NIC's
-collector (`tapas_audit_*`) and the audit collector's own counts. Grafana gets no data source
-for the audit Loki.
+collector (`tapas_audit_*`) and the audit collector's and the Keycloak reader's own counts. Grafana gets
+no data source for the audit Loki. The dashboard does not show the Keycloak reader's counts yet.
 
 | Alert | Fires when | What to do |
 |---|---|---|
@@ -197,16 +277,30 @@ for the audit Loki.
 | Audit events are set aside | Tapas has set aside any event the audit log refused | run `javo audit set-aside list`, then retry or discard |
 | Audit events were rejected | the audit collector dropped an event that breaks a rule of the format, in the last 5 minutes | read the collector's log line for the rule (`kubectl logs`, the command is in the alert), then fix the sender |
 | Tapas audit export metrics are missing (with a `tapas` source listed) | Mimir has had no `tapas_audit_export_oldest_age` sample for 5 minutes, for 1 minute | check that Tapas runs, that its audit export is on, and that its `OTEL_*` settings send metrics to NIC's collector |
-| Audit collector metrics are missing (with a source listed) | Mimir has had none of the audit collector's own series for 5 minutes, for 1 minute | check that the audit collector runs, and that NIC's collector pods match `audit.collector.metricsScraper` and scrape annotated pods |
+| Audit collector metrics are missing (with a `v1` source listed) | Mimir has had none of the audit collector's own series for 5 minutes, for 1 minute | check that the audit collector runs, and that NIC's collector pods match `audit.collector.metricsScraper` and scrape annotated pods |
 
-The first three read no data as nothing to report: a quiet export, or nothing rejected since
+With a `keycloak` source, five more:
+
+| Alert | Fires when | What to do |
+|---|---|---|
+| Keycloak audit events were rejected | the Keycloak reader could not read an event line, or the event breaks a rule of the format, in the last 5 minutes | for rule `keycloak.unparsed`, check Keycloak's console log format and version; otherwise read the reader's log line for the rule |
+| Keycloak audit events were dropped | the audit Loki refused an event for good, in the last 5 minutes | read the status in the reader's log, then check the audit Loki |
+| The Keycloak reader is not getting events into the audit Loki | sends have not gone through for 5 minutes, for 1 minute | check that the audit Loki runs and that `audit.keycloakReader.dns` matches the cluster's DNS, before Keycloak's log rotates |
+| The Keycloak reader finds no Keycloak log | no reader has had a Keycloak log file open for 10 minutes, for 1 minute | check that Keycloak runs, that `namespace`, `pod` and `container` name it, that a reader runs on its node, and that the node (SELinux, for example) lets it read the files |
+| Keycloak reader metrics are missing | Mimir has had none of the reader's own series for 5 minutes, for 1 minute | check that the reader's pods run (the namespace must admit `privileged` pods), and `audit.collector.metricsScraper` as above |
+
+"Finds no Keycloak log" takes all readers and `keycloak` sources together, so it does not catch
+one bad node among several, or one of two sources.
+
+The first three of the first table read no data as nothing to report: a quiet export, or nothing rejected since
 the collector started. After a gap in the collector's metrics (Mimir or the scrape was down) the
 rejects rule does not alert again on old rejects, but it also misses rejects from during the
 gap, unless the collector started in the last 10 minutes: after an outage, check the
-collector's log. The two absence rules cover the paths themselves, so a Tapas that
+collector's log. The Keycloak reader's rejected and dropped rules work the same way, by the
+reader's metrics and log. The first table's two absence rules cover the paths themselves, so a Tapas that
 stopped reporting or a collector nobody scrapes is an alert, within 7 minutes of the last
 sample. The Tapas one renders only with a source whose `app` is `tapas`, and the collector
-one with any source: without a source nothing sends, and a deployment that does not list
+one with any `v1` source: without a source nothing sends, and a deployment that does not list
 Tapas would otherwise get the Tapas alert forever. The audit
 collector's own series carry the job `<namespace>/nebari-audit-collector`: its `service.name`, after
 the pod's namespace, which NIC's collector adds. The rules and the dashboard match it with or
@@ -217,11 +311,14 @@ a Mimir set to add suffixes would leave them with no data, and the absence rules
 
 Grafana reads alert rule files when it starts. An init container copies them in before Grafana
 starts, without signing in, so they still load after an admin changes the password in the UI.
-After you turn `audit.enabled` on, or upgrade to a chart with changed rules, restart Grafana
+After you turn `audit.enabled` on, change `audit.sources` so that rules come or go (a `keycloak`
+source, one with app `tapas`, the first or last `v1` source), or upgrade to a chart with changed rules, restart Grafana
 (`kubectl rollout restart deployment/<release>-grafana`) to load them. The dashboard needs no
-restart. Turning `audit.enabled` off removes the rule files, but rules Grafana has already
-loaded stay in its database, and as provisioned rules neither the UI nor the API deletes them.
-To remove them, add a ConfigMap labelled `grafana_alert: "1"` in Grafana's namespace whose
+restart. Turning `audit.enabled` off, or removing a source, takes the rules out of the files, but
+rules Grafana has already loaded stay in its database, also after a restart, and as provisioned
+rules neither the UI nor the API deletes them. After the last `keycloak` or `v1` source is removed,
+its "metrics are missing" alert fires until the rule is deleted; the `tapas` one fires once Tapas
+stops sending its metrics. To remove them, add a ConfigMap labelled `grafana_alert: "1"` in Grafana's namespace whose
 file lists them under `deleteRules`, restart Grafana, then delete that ConfigMap:
 
 ```yaml
@@ -232,7 +329,16 @@ deleteRules:
   - {orgId: 1, uid: nebari-audit-rejects}
   - {orgId: 1, uid: nebari-audit-tapas-metrics-missing}
   - {orgId: 1, uid: nebari-audit-collector-metrics-missing}
+  - {orgId: 1, uid: nebari-audit-keycloak-rejects}
+  - {orgId: 1, uid: nebari-audit-keycloak-dropped}
+  - {orgId: 1, uid: nebari-audit-keycloak-stuck}
+  - {orgId: 1, uid: nebari-audit-keycloak-no-log}
+  - {orgId: 1, uid: nebari-audit-keycloak-metrics-missing}
 ```
+
+This is the list for `audit.enabled` off. For a removed source, list only its rules: the five
+`nebari-audit-keycloak-*` for the last `keycloak` source, `nebari-audit-tapas-metrics-missing` for
+`tapas`, and `nebari-audit-collector-metrics-missing` for the last `v1` source.
 
 ## `mimir` — monolithic Mimir
 

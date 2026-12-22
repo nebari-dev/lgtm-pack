@@ -254,6 +254,7 @@ let one application write under another's name. Call only with audit on.
 {{- $reserved := list "8888" "13133" -}}
 {{- $apps := dict -}}
 {{- $ports := dict -}}
+{{- $keycloakNamespaces := dict -}}
 {{- if not (kindIs "slice" (.Values.audit.sources | default list)) }}
 {{- fail (printf "audit.sources must be a list of {namespace, app, format, port}, got %s" (kindOf .Values.audit.sources)) }}
 {{- end }}
@@ -269,8 +270,24 @@ let one application write under another's name. Call only with audit on.
 {{- if not (regexMatch $dnsLabel (toString $s.namespace)) }}
 {{- fail (printf "audit.sources: namespace %q of app %q is not a DNS label" (toString $s.namespace) $app) }}
 {{- end }}
+{{- if eq (toString $s.format) "keycloak" }}
+{{- if hasKey $s "port" }}
+{{- fail (printf "audit.sources: app %q has format keycloak, which reads pod logs and takes no port: remove its port" $app) }}
+{{- end }}
+{{- if not (regexMatch "^[a-z0-9][-a-z0-9.]{0,252}$" (include "nebari-lgtm-pack.audit.keycloak.pod" $s)) }}
+{{- fail (printf "audit.sources: pod %q of app %q must be the start of Keycloak's pod names (lowercase letters, digits, '-' and '.'): the Keycloak reader reads only those pods' logs" (include "nebari-lgtm-pack.audit.keycloak.pod" $s) $app) }}
+{{- end }}
+{{- if not (regexMatch $dnsLabel (include "nebari-lgtm-pack.audit.keycloak.container" $s)) }}
+{{- fail (printf "audit.sources: container %q of app %q must be the name of Keycloak's container (a DNS label): the Keycloak reader reads only its logs" (include "nebari-lgtm-pack.audit.keycloak.container" $s) $app) }}
+{{- end }}
+{{- $ns := toString $s.namespace }}
+{{- if hasKey $keycloakNamespaces $ns }}
+{{- fail (printf "audit.sources: namespace %q is listed with format keycloak by both %q and %q: each event would be stored twice" $ns (get $keycloakNamespaces $ns) $app) }}
+{{- end }}
+{{- $_ := set $keycloakNamespaces $ns $app }}
+{{- else }}
 {{- if ne (toString $s.format) "v1" }}
-{{- fail (printf "audit.sources: format %q of app %q is not supported yet: this version of the chart takes only format v1, events sent over OTLP" (toString $s.format) $app) }}
+{{- fail (printf "audit.sources: format %q of app %q is not supported yet: this version of the chart takes format v1 (events sent over OTLP) and keycloak (Keycloak's event log lines)" (toString $s.format) $app) }}
 {{- end }}
 {{- $port := toString $s.port }}
 {{- if or (not (or (kindIs "int64" $s.port) (kindIs "float64" $s.port) (kindIs "int" $s.port))) (not (regexMatch "^[0-9]+$" $port)) (lt (atoi $port) 1024) (gt (atoi $port) 65535) (has $port $reserved) }}
@@ -281,6 +298,7 @@ let one application write under another's name. Call only with audit on.
 {{- end }}
 {{- $_ := set $ports $port $app }}
 {{- end }}
+{{- end }}
 {{- if and .Values.audit.sources (not .Values.audit.collector) }}
 {{- fail "audit.collector has no values, as after `helm upgrade --reuse-values` from a release without it: the audit collector would have no image and would not wait before it listens. Use --reset-then-reuse-values or pass your values file instead." }}
 {{- end }}
@@ -289,6 +307,18 @@ let one application write under another's name. Call only with audit on.
 {{- end }}
 {{- if and .Values.audit.sources .Values.audit.collector (not .Values.audit.collector.metricsScraper) }}
 {{- fail "audit.collector.metricsScraper must not be empty: it names who may scrape the collector's metrics port (8888), and the NetworkPolicy needs a peer for it" }}
+{{- end }}
+{{- if $keycloakNamespaces }}
+{{- if not .Values.audit.keycloakReader }}
+{{- fail "audit.keycloakReader has no values, as after `helm upgrade --reuse-values` from a release without it: the Keycloak reader would have no place to keep. Use --reset-then-reuse-values or pass your values file instead." }}
+{{- end }}
+{{- $positions := toString .Values.audit.keycloakReader.positionHostPath }}
+{{- if or (not (regexMatch `^(/[^/,:]+)+$` $positions)) (regexMatch `/\.\.?(/|$)` $positions) }}
+{{- fail (printf "audit.keycloakReader.positionHostPath must be an absolute path on the node with no . or .. part, got %q: with a format keycloak source the Keycloak reader keeps its place in Keycloak's logs there, as root" $positions) }}
+{{- end }}
+{{- if not (.Values.audit.lokiAccess | default dict).keycloakReader }}
+{{- fail "audit.lokiAccess.keycloakReader must not be empty: the audit Loki's NetworkPolicy admits the Keycloak reader by it" }}
+{{- end }}
 {{- end }}
 {{- end }}
 
@@ -379,6 +409,40 @@ app.kubernetes.io/managed-by: {{ .Release.Service }}
 {{- end }}
 
 {{/*
+The Keycloak reader's labels. The audit Loki's NetworkPolicy admits pods with
+app.kubernetes.io/name audit-keycloak-reader and this release's instance
+(audit.lokiAccess.keycloakReader), only with a format keycloak source.
+*/}}
+{{- define "nebari-lgtm-pack.audit.keycloakReader.selectorLabels" -}}
+app.kubernetes.io/name: audit-keycloak-reader
+app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}
+
+{{- define "nebari-lgtm-pack.audit.keycloakReader.labels" -}}
+helm.sh/chart: {{ include "nebari-lgtm-pack.chart" . }}
+{{ include "nebari-lgtm-pack.audit.keycloakReader.selectorLabels" . }}
+{{- if .Chart.AppVersion }}
+app.kubernetes.io/version: {{ .Chart.AppVersion | quote }}
+{{- end }}
+app.kubernetes.io/managed-by: {{ .Release.Service }}
+{{- end }}
+
+{{- define "nebari-lgtm-pack.audit.keycloakReader.fullname" -}}
+{{- printf "%s-audit-keycloak-reader" .Release.Name | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{/*
+Truthy when audit is on and a format keycloak source is listed.
+*/}}
+{{- define "nebari-lgtm-pack.audit.keycloakReader.enabled" -}}
+{{- if include "nebari-lgtm-pack.audit.enabled" . }}
+{{- range (.Values.audit.sources | default list) }}
+{{- if eq (toString .format) "keycloak" }}true{{ end }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
 The OTLP attributes of audit event format v1, in the format's field order
 (time is the record's timestamp). Anything else a source sends is dropped.
 */}}
@@ -464,6 +528,56 @@ breaks the rule; a value of the wrong type breaks its field's rule.
 {{- end }}
 
 {{/*
+How the Keycloak reader reads Keycloak's event log lines (Keycloak 26.8.1's
+jboss-logging event listener, services/src/main/java/org/keycloak/events/log/
+JBossLoggingEventListenerProvider.java: logEvent and logAdminEvent), as YAML:
+line, the lines it takes at all (an event line of the three user event types
+or an admin event); known, any event line in this format, of any type;
+logger, any line that names the event logger org.keycloak.events, in any
+format: such a line that is not known is taken too, so that a change of the
+console format is counted under keycloak.unparsed and not dropped unseen;
+user and admin, the parts it reads of each; id and kind, the format's
+patterns. Keycloak writes the fixed fields first, in this order,
+and quotes every value, writing a quote inside a value as \" (sanitize, with
+StringUtil.sanitizeSpacesAndQuotes): so =" occurs only where a field starts,
+and a value such as a username cannot pass for another field. Nothing else
+of a line is read: no username, email, session, token or representation.
+An admin's sign-out of one session (resourceType USER_SESSION, Keycloak
+26.8.1 RealmAdminResource.deleteSession) has the session ID in its
+resourcePath, so that event gets no object.id.
+*/}}
+{{/*
+A format keycloak source's pod name prefix and container name, called with
+its entry. The defaults are those of NIC's Keycloak: the codecentric
+keycloakx chart 7.1.6 as release keycloak (nebari-dev/
+nebari-infrastructure-core pkg/argocd/templates/apps/keycloak.yaml), whose
+StatefulSet keycloak-keycloakx (templates/_helpers.tpl keycloak.fullname)
+runs pods keycloak-keycloakx-<n> with the container keycloak
+(templates/statefulset.yaml).
+*/}}
+{{- define "nebari-lgtm-pack.audit.keycloak.pod" -}}
+{{- if hasKey . "pod" }}{{ toString .pod }}{{ else }}keycloak-keycloakx-{{ end }}
+{{- end }}
+
+{{- define "nebari-lgtm-pack.audit.keycloak.container" -}}
+{{- if hasKey . "container" }}{{ toString .container }}{{ else }}keycloak{{ end }}
+{{- end }}
+
+{{- define "nebari-lgtm-pack.audit.keycloak.patterns" -}}
+{{- $prefix := `^\S+ \S+ +[A-Z]+ +\[org\.keycloak\.events\] \([^)]*\) ` -}}
+{{- $end := `(?:, error="(?P<error>.*?)")?(?:, |$)` -}}
+{{- dict
+  "line" (printf `%s(type="(LOGIN|LOGIN_ERROR|LOGOUT)"|operationType="[A-Z_]+"), ` $prefix)
+  "known" (printf `%s(type|operationType)="[A-Z_]+", ` $prefix)
+  "logger" `org\.keycloak\.events[^.\w]`
+  "user" (printf `%stype="(?P<type>LOGIN|LOGIN_ERROR|LOGOUT)", realmId=".*?", realmName=".*?", clientId="(?P<client>.*?)", userId="(?P<user>.*?)"(?:, sessionId=".*?")?, ipAddress="(?P<ip>.*?)"%s` $prefix $end)
+  "admin" (printf `%soperationType="(?P<operation>[A-Z_]+)", realmId=".*?", realmName=".*?", clientId=".*?", userId="(?P<user>.*?)", ipAddress="(?P<ip>.*?)", resourceType="(?P<resource>.*?)", resourcePath="(?P<path>.*?)"%s` $prefix $end)
+  "id" `^[A-Za-z0-9._:/-]{1,128}$`
+  "kind" `^[a-z0-9_.]{1,64}$`
+  | toYaml }}
+{{- end }}
+
+{{/*
 The audit collector's config. Per v1 source <app>: the receiver otlp/<app> on
 its port feeds logs/<app>, whose transform keeps only the format's attributes
 and sets app to the constant <app>; routing/<app> sends an event that breaks a
@@ -473,11 +587,34 @@ it to the audit Loki. Nothing batches, queues or retries, so a sender gets the
 audit Loki's own answer. The collector's own log is not sampled: by default
 it keeps the first 10 lines with one message in 10 s, and every reject is a
 line with the same message, so most would go unlogged. Call only with audit
-on and a source listed. Its own metrics carry service.name
+on and a v1 source listed. Its own metrics carry service.name
 nebari-audit-collector, which Mimir stores in their job label: the audit
 dashboard and alerts tell its series from any other collector's by it.
 */}}
 {{- define "nebari-lgtm-pack.audit.collector.config" -}}
+{{- include "nebari-lgtm-pack.audit.pipelines.config" (dict "root" . "reader" false) }}
+{{- end }}
+
+{{/*
+The Keycloak reader's config: the same pipelines, for the format keycloak
+sources only, each read from the node's pod logs (file_log/<app>) and sent to
+the audit Loki by its own exporter. Its metrics carry service.name
+nebari-audit-keycloak-reader. Call only with audit on and a keycloak source.
+*/}}
+{{- define "nebari-lgtm-pack.audit.keycloakReader.config" -}}
+{{- include "nebari-lgtm-pack.audit.pipelines.config" (dict "root" . "reader" true) }}
+{{- end }}
+
+{{/*
+Both configs, from one place, so that both apply the same rules: with reader
+false, the v1 sources (the collector); with reader true, the keycloak sources
+(the Keycloak reader). Called with a dict: root, the chart's context, and
+reader.
+*/}}
+{{- define "nebari-lgtm-pack.audit.pipelines.config" -}}
+{{- $root := .root -}}
+{{- $reader := .reader -}}
+{{- with $root -}}
 {{- $attributes := include "nebari-lgtm-pack.audit.v1.attributes" . | fromYamlArray -}}
 {{- $rules := include "nebari-lgtm-pack.audit.v1.rules" . | fromYamlArray -}}
 {{- $keep := list -}}
@@ -523,6 +660,7 @@ and the body's hash, which then match those of the event without it.
     (printf "set(log.body, Concat([log.attributes[\"audit.id\"], SHA256(Concat([%s], \"|\"))], \" \"))" (join ", " $hashed))
   )))
 ) -}}
+{{- if not $reader }}
 {{- $_ := set $exporters "otlp_http/audit-loki" (dict
   "logs_endpoint" (printf "%s/otlp/v1/logs" (include "nebari-lgtm-pack.audit.lokiURL" .))
   "compression" "none"
@@ -530,37 +668,144 @@ and the body's hash, which then match those of the event without it.
   "sending_queue" $noQueue
   "retry_on_failure" (dict "enabled" false)
 ) -}}
+{{- end }}
+{{- $clear := list
+  "set(log.trace_id, TraceID(0x00000000000000000000000000000000))"
+  "set(log.span_id, SpanID(0x0000000000000000))"
+  "set(log.flags, 0)"
+  "set(log.observed_time_unix_nano, 0)"
+  "set(log.severity_text, \"\")"
+  "set(log.severity_number, 0)"
+  "set(log.dropped_attributes_count, 0)"
+-}}
+{{- $scope := dict "context" "scope" "statements" (list
+  "set(scope.name, \"\")"
+  "set(scope.version, \"\")"
+  "keep_keys(scope.attributes, [])"
+  "set(scope.dropped_attributes_count, 0)"
+) -}}
+{{- $extensions := dict "health_check" (dict "endpoint" "0.0.0.0:13133") -}}
+{{- $serviceExtensions := list "health_check" -}}
 {{- range $s := .Values.audit.sources }}
+{{- if eq (eq (toString $s.format) "keycloak") $reader }}
 {{- $app := $s.app }}
-{{- $_ := set $receivers (printf "otlp/%s" $app) (dict "protocols" (dict "http" (dict "endpoint" (printf "0.0.0.0:%d" (int $s.port))))) -}}
+{{- $resource := dict "context" "resource" "statements" (list
+  "keep_keys(resource.attributes, [])"
+  (printf "set(resource.attributes[\"app\"], %q)" $app)
+) -}}
+{{- $table := list -}}
+{{- $receiver := printf "otlp/%s" $app -}}
+{{- $exporter := "otlp_http/audit-loki" -}}
+{{- if eq (toString $s.format) "keycloak" }}
+{{- $receiver = printf "file_log/%s" $app -}}
+{{- $exporter = printf "otlp_http/audit-loki.%s" $app -}}
+{{- $kc := include "nebari-lgtm-pack.audit.keycloak.patterns" $root | fromYaml -}}
+{{- $_ := set $extensions "file_storage/keycloak" (dict "directory" "/var/lib/keycloak-reader" "fsync" true) -}}
+{{- if not (has "file_storage/keycloak" $serviceExtensions) }}
+{{- $serviceExtensions = append $serviceExtensions "file_storage/keycloak" -}}
+{{- end }}
+{{- /*
+The node's log files of Keycloak's own container only
+(/var/log/pods/<namespace>_<pod>_<uid>/<container>/): of the pods of that
+namespace whose name starts with the source's pod prefix, the container
+named by its container. A namespace is a DNS label and a pod name has no
+"_", so no other namespace's folder matches; a sidecar, or a pod of the
+namespace with another name, is not read. A pod made there with the same
+prefix and container name is. The kubelet's rotated files are read too,
+until it compresses them. Lines that are not one of Keycloak's sign-in,
+failed sign-in, sign-out or admin event lines are dropped before the pipeline,
+except a line that names the event logger and is not an event line in this
+format: keycloak.unparsed counts it. include_file_path sets log.file.path,
+by which the container parser joins a file's partial lines (P) to that
+file's next line only (pkg/stanza v0.167.0, operator/parser/container/
+config.go: createRecombineConfig): without it every file shares one buffer.
+keep_keys removes it before anything is stored.
+*/}}
+{{- $files := printf "/var/log/pods/%s_%s*_*/%s" $s.namespace (include "nebari-lgtm-pack.audit.keycloak.pod" $s) (include "nebari-lgtm-pack.audit.keycloak.container" $s) -}}
+{{- $_ := set $receivers $receiver (dict
+  "include" (list (printf "%s/*.log*" $files))
+  "exclude" (list (printf "%s/*.gz" $files) (printf "%s/*.tmp" $files))
+  "include_file_path" true
+  "start_at" "beginning"
+  "storage" "file_storage/keycloak"
+  "operators" (list
+    (dict "type" "container" "add_metadata_from_filepath" false "on_error" "drop_quiet")
+    (dict "type" "filter" "expr" (printf "not (body matches %q or (body matches %q and not (body matches %q)))" $kc.line $kc.logger $kc.known) "on_error" "drop_quiet")
+  )
+) -}}
+{{- $_ := set $processors (printf "transform/%s" $app) (dict
+  "error_mode" "propagate"
+  "log_statements" (list
+    (dict "context" "log" "statements" (concat
+      (list
+        (printf "merge_maps(log.cache, ExtractPatterns(log.body, %q), \"upsert\")" $kc.user)
+        (printf "merge_maps(log.cache, ExtractPatterns(log.body, %q), \"upsert\")" $kc.admin)
+        "keep_keys(log.attributes, [])"
+        "set(log.attributes[\"audit.audit_version\"], 1) where log.cache[\"type\"] != nil or log.cache[\"operation\"] != nil"
+        "set(log.attributes[\"audit.id\"], SHA256(Concat([log.time_unix_nano, log.body], \" \"))) where log.attributes[\"audit.audit_version\"] != nil"
+        "set(log.attributes[\"audit.action\"], Concat([\"keycloak\", ToLowerCase(log.cache[\"type\"])], \".\")) where log.cache[\"type\"] != nil"
+        "set(log.attributes[\"audit.action\"], Concat([\"keycloak.admin\", ToLowerCase(log.cache[\"resource\"]), ToLowerCase(log.cache[\"operation\"])], \".\")) where log.cache[\"operation\"] != nil"
+        "set(log.attributes[\"audit.result\"], \"allowed\") where log.attributes[\"audit.audit_version\"] != nil"
+        "set(log.attributes[\"audit.result\"], \"refused\") where log.attributes[\"audit.audit_version\"] != nil and log.cache[\"error\"] != nil and log.cache[\"error\"] != \"\""
+        (printf "set(log.attributes[\"audit.outcome\"], log.cache[\"error\"]) where log.attributes[\"audit.audit_version\"] != nil and IsMatch(log.cache[\"error\"], %q)" $kc.kind)
+        "set(log.attributes[\"audit.actor.kind\"], \"person\") where log.attributes[\"audit.audit_version\"] != nil"
+        (printf "set(log.attributes[\"audit.actor.subject\"], log.cache[\"user\"]) where log.attributes[\"audit.audit_version\"] != nil and log.cache[\"user\"] != \"null\" and IsMatch(log.cache[\"user\"], %q)" $kc.id)
+        "set(log.attributes[\"audit.via.kind\"], \"session\") where log.attributes[\"audit.audit_version\"] != nil and log.cache[\"type\"] != nil"
+        "set(log.attributes[\"audit.via.kind\"], \"token\") where log.attributes[\"audit.audit_version\"] != nil and log.cache[\"operation\"] != nil"
+        "set(log.attributes[\"audit.object.kind\"], \"client\") where log.cache[\"type\"] != nil"
+        "set(log.attributes[\"audit.object.kind\"], ToLowerCase(log.cache[\"resource\"])) where log.cache[\"operation\"] != nil"
+        (printf "set(log.attributes[\"audit.object.id\"], log.cache[\"client\"]) where log.cache[\"type\"] != nil and IsMatch(log.cache[\"client\"], %q)" $kc.id)
+        (printf "set(log.attributes[\"audit.object.id\"], log.cache[\"path\"]) where log.cache[\"operation\"] != nil and log.cache[\"resource\"] != \"USER_SESSION\" and IsMatch(log.cache[\"path\"], %q)" $kc.id)
+        "set(log.attributes[\"audit.source_ip\"], log.cache[\"ip\"]) where log.attributes[\"audit.audit_version\"] != nil and log.cache[\"ip\"] != nil and IsInCIDR(log.cache[\"ip\"], [\"0.0.0.0/0\", \"::/0\"])"
+      )
+      $clear
+    ))
+    $resource
+    $scope
+  )
+) -}}
+{{- $unparsed := printf "logs/%s.keycloak.unparsed" $app -}}
+{{- $table = append $table (dict "context" "log" "condition" "log.attributes[\"audit.audit_version\"] == nil" "pipelines" (list $unparsed)) -}}
+{{- $_ := set $exporters (printf "debug/%s.keycloak.unparsed" $app) (dict "verbosity" "basic" "sampling_initial" 1000000 "sending_queue" $noQueue) -}}
+{{- $_ := set $pipelines $unparsed (dict "receivers" (list (printf "routing/%s" $app)) "exporters" (list (printf "debug/%s.keycloak.unparsed" $app))) -}}
+{{- /*
+Keycloak keeps no queue of its own, so this exporter keeps the promise:
+the reader waits for each line's answer (wait_for_result, with the
+stanza.synchronousLogEmitter feature gate), no answer, 429, 502, 503 and
+504 are retried with no time limit (max_elapsed_time 0), and any other
+answer is final for that event alone (one event per request) and counted
+in otelcol_exporter_send_failed_log_records with error.permanent true.
+*/}}
+{{- $_ := set $exporters $exporter (dict
+  "logs_endpoint" (printf "%s/otlp/v1/logs" (include "nebari-lgtm-pack.audit.lokiURL" $root))
+  "compression" "none"
+  "timeout" "10s"
+  "retry_on_failure" (dict "enabled" true "max_elapsed_time" 0)
+  "sending_queue" (dict
+    "enabled" true
+    "wait_for_result" true
+    "block_on_overflow" true
+    "sizer" "items"
+    "queue_size" 1000
+    "num_consumers" 1
+    "batch" (dict "sizer" "items" "min_size" 1 "max_size" 1 "flush_timeout" "200ms")
+  )
+) -}}
+{{- else }}
+{{- $_ := set $receivers $receiver (dict "protocols" (dict "http" (dict "endpoint" (printf "0.0.0.0:%d" (int $s.port))))) -}}
 {{- $_ := set $processors (printf "transform/%s" $app) (dict
   "error_mode" "propagate"
   "log_statements" (list
     (dict "context" "log" "statements" (concat
       (list (printf "keep_keys(log.attributes, [%s])" (join ", " $keep)))
       $single
-      (list
-      "set(log.trace_id, TraceID(0x00000000000000000000000000000000))"
-      "set(log.span_id, SpanID(0x0000000000000000))"
-      "set(log.flags, 0)"
-      "set(log.observed_time_unix_nano, 0)"
-      "set(log.severity_text, \"\")"
-      "set(log.severity_number, 0)"
-      "set(log.dropped_attributes_count, 0)"
-    )))
-    (dict "context" "resource" "statements" (list
-      "keep_keys(resource.attributes, [])"
-      (printf "set(resource.attributes[\"app\"], %q)" $app)
+      $clear
     ))
-    (dict "context" "scope" "statements" (list
-      "set(scope.name, \"\")"
-      "set(scope.version, \"\")"
-      "keep_keys(scope.attributes, [])"
-      "set(scope.dropped_attributes_count, 0)"
-    ))
+    $resource
+    $scope
   )
 ) -}}
-{{- $table := list -}}
+{{- end }}
 {{- range $rules }}
 {{- $rejects := printf "logs/%s.%s" $app .rule -}}
 {{- $table = append $table (dict "context" "log" "condition" .condition "pipelines" (list $rejects)) -}}
@@ -573,33 +818,35 @@ and the body's hash, which then match those of the event without it.
   "table" $table
 ) -}}
 {{- $_ := set $pipelines (printf "logs/%s" $app) (dict
-  "receivers" (list (printf "otlp/%s" $app))
+  "receivers" (list $receiver)
   "processors" (list (printf "transform/%s" $app))
   "exporters" (list (printf "routing/%s" $app))
 ) -}}
 {{- $_ := set $pipelines (printf "logs/%s.store" $app) (dict
   "receivers" (list (printf "routing/%s" $app))
   "processors" (list "transform/body")
-  "exporters" (list "otlp_http/audit-loki")
+  "exporters" (list $exporter)
 ) -}}
+{{- end }}
 {{- end }}
 {{- $config := dict
   "receivers" $receivers
   "processors" $processors
   "connectors" $connectors
   "exporters" $exporters
-  "extensions" (dict "health_check" (dict "endpoint" "0.0.0.0:13133"))
+  "extensions" $extensions
   "service" (dict
-    "extensions" (list "health_check")
+    "extensions" $serviceExtensions
     "pipelines" $pipelines
     "telemetry" (dict
-      "resource" (dict "service.name" "nebari-audit-collector")
+      "resource" (dict "service.name" (ternary "nebari-audit-keycloak-reader" "nebari-audit-collector" $reader))
       "logs" (dict "encoding" "json" "sampling" (dict "enabled" false))
       "metrics" (dict "level" "detailed" "readers" (list (dict "pull" (dict "exporter" (dict "prometheus" (dict "host" "0.0.0.0" "port" 8888))))))
     )
   )
 -}}
 {{- toYaml $config }}
+{{- end }}
 {{- end }}
 
 {{/*

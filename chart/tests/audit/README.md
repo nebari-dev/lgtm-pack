@@ -15,3 +15,12 @@ The other files serve the script: `cases.py` makes the OTLP requests and checks
 what the audit Loki stored, and `loki-standin.py` answers in the audit Loki's
 place with a status the script sets, and reports the attribute keys of the records
 it got (never their values).
+
+`keycloak-lines.txt` is Keycloak 26.8.1's console log with made-up people, each
+line with what the Keycloak reader (not the collector: a DaemonSet of its own,
+`templates/audit/keycloak-reader.yaml`) must make of it; its header says how it
+was captured. `chart/tests/audit-keycloak.sh` writes those lines to a node
+folder and runs the rendered reader on it, and `keycloak.py` plans them and
+checks what the audit Loki stored and what the reader logged. It uses
+`loki-standin.py` too, and Prometheus to evaluate the reader's stuck and
+no-log alerts. It runs under bash 3.2 or later.
