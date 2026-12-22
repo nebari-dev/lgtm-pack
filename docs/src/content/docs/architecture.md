@@ -12,14 +12,14 @@ override that feeds it all.
 
 | Piece | Source |
 |---|---|
-| Grafana | `grafana` subchart, 10.5.15, image pinned to 12.4.17 |
-| Loki | `loki` subchart, 6.53.0 |
-| Tempo | `tempo` subchart, 1.24.4 |
-| Mimir (distributed) | `mimir-distributed` subchart, 6.0.5 — conditional |
-| Mimir (monolithic) | this chart's own `templates/mimir/`, image `grafana/mimir:3.0.1` |
-| Promtail | `promtail` subchart, 6.17.1 |
-| kube-state-metrics | `kube-state-metrics` subchart, 7.1.0 |
-| prometheus-node-exporter | `prometheus-node-exporter` subchart, 4.51.1 |
+| Grafana | `grafana-community/grafana` subchart, 15.5.0, image `13.4.0` (not distroless) |
+| Loki | `grafana-community/loki` subchart, 22.6.0 |
+| Tempo | `grafana-community/tempo` subchart, 3.2.2 |
+| Mimir (distributed) | `grafana/mimir-distributed` subchart, 6.2.3, conditional |
+| Mimir (monolithic) | this chart's own `templates/mimir/`, image `grafana/mimir:3.2.7` |
+| Promtail | `grafana/promtail` subchart, 6.17.1 |
+| kube-state-metrics | `prometheus-community/kube-state-metrics` subchart, 9.2.0 |
+| prometheus-node-exporter | `prometheus-community/prometheus-node-exporter` subchart, 6.0.1 |
 | Datasources, generated admin password, Grafana and Promtail RBAC, OAuth env, dashboards, `NebariApp`, OTel override | this chart |
 
 The Mimir image tag is deliberately kept in lockstep with the `mimir-distributed`
