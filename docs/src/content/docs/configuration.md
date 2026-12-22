@@ -228,6 +228,10 @@ alerts below exists.
 
 Before you list it:
 
+- **Successful events:** Keycloak logs them at debug by default, so without this only failed
+  sign-ins are stored. Set `KC_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SUCCESS_LEVEL=info` in the
+  environment of Keycloak's container. On a NIC cluster there is no option for it yet
+  (nebari-dev/nebari-infrastructure-core#819).
 - **Pod Security:** the reader runs as root and mounts the node's `/var/log/pods` read-only. The
   whole release namespace must be labelled `pod-security.kubernetes.io/enforce: privileged`. At
   `baseline` or `restricted` the reader gets no pods, and nothing else is affected.

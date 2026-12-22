@@ -507,7 +507,9 @@ audit:
   # restricted instead, the DaemonSet is refused its pods: no Keycloak event
   # is read, and nebari-audit-keycloak-metrics-missing fires. Nothing
   # else stops: the collector, Tapas's events and the rest of the release run
-  # as before. Keycloak must log its successful events at info. A line of
+  # as before. Keycloak must log its successful events at info, which is
+  # not its default: set
+  # KC_SPI_EVENTS_LISTENER__JBOSS_LOGGING__SUCCESS_LEVEL=info on it. A line of
   # the logger org.keycloak.events in a format the reader does not know is
   # counted as a reject (rule keycloak.unparsed), not dropped unseen.
   # A Keycloak event is lost, and Keycloak keeps no copy, when the audit Loki
