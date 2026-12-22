@@ -1209,12 +1209,14 @@ jq -e 'all(.panels[]; (.targets | length) > 0 and all(.targets[]; (.expr | lengt
 stored_metrics="otelcol_exporter_send_failed_log_records otelcol_exporter_sent_log_records otelcol_process_uptime tapas_audit_export_failures tapas_audit_export_oldest_age tapas_audit_export_pending tapas_audit_export_set_aside tapas_audit_read_refusals"
 used="$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE '\b(tapas_audit|otelcol)_[a-z_]+' | sort -u | xargs)"
 [ "$used" = "$stored_metrics" ] || fail "the audit dashboard must query exactly the stored metrics [${stored_metrics}], got [${used}]"
-# The collector's series in the dashboard are the audit collector's only.
-[ -z "$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE 'otelcol_[a-z_]+\{[^}]*\}' | grep -v 'job="nebari-audit-collector"')" ] \
-  || fail "every otelcol_* selector in the audit dashboard must match job=\"nebari-audit-collector\""
+# The collector's series in the dashboard are the audit collector's only. NIC's
+# collector adds the pod's namespace (service.namespace), so Mimir stores the
+# job as <namespace>/<service.name>; without that it is the bare service.name.
+[ -z "$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE 'otelcol_[a-z_]+\{[^}]*\}' | grep -vF 'job=~"(.+/)?nebari-audit-collector"')" ] \
+  || fail "every otelcol_* selector in the audit dashboard must match the job nebari-audit-collector, with or without a namespace before it"
 # Its counters: a new series counts whole only if the collector's metrics had
 # no gap or it is young, so old counts do not show again after a gap.
-uptime_x='otelcol_process_uptime{job="nebari-audit-collector"}'
+uptime_x='otelcol_process_uptime{job=~"(.+/)?nebari-audit-collector"}'
 jq -e --arg g " and on (job, instance) (${uptime_x} offset \$__rate_interval or ${uptime_x} < \$__rate_interval_ms / 1000 + 300)) or increase(" \
   '[.panels[].targets[].expr | select(contains("otelcol_"))] | length == 2 and all(.[]; contains($g))' <<<"$dash_json" >/dev/null \
   || fail "the audit dashboard's otelcol_* counters must count a new series whole only when the collector's uptime was there a window ago or is young"
@@ -1235,10 +1237,10 @@ threshold() {
 [ "$(threshold nebari-audit-set-aside)" = '["mimir","max(tapas_audit_export_set_aside)","threshold","A","gt",0,"C","0s"]' ] \
   || fail "the set-aside rule must fire as soon as an event is set aside, got $(threshold nebari-audit-set-aside)"
 # Rejects: only the audit collector's debug/<app>.<rule> exporters (its
-# series carry job="nebari-audit-collector"), a series new in the window
+# series carry job="<namespace>/nebari-audit-collector"), a series new in the window
 # counted whole (but not one that is back after a gap in the collector's
 # metrics), by app and rule.
-rejects_x='otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}'
+rejects_x='otelcol_exporter_sent_log_records{job=~"(.+/)?nebari-audit-collector",exporter=~"debug/.+"}'
 rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${rejects_x} unless ${rejects_x} offset 5m and on (job, instance) (${uptime_x} offset 5m or ${uptime_x} < 600)) or increase(${rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
 reject_rule="$(threshold nebari-audit-rejects)"
 [ "$reject_rule" = "$(jq -cn --arg e "$rejects_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s"]')" ] \
@@ -1267,7 +1269,7 @@ used="$(jq -r '.groups[].rules[].data[].model.expr // ""' <<<"$rules_json" | gre
 [ "$(rule nebari-audit-tapas-metrics-missing '.uid')" = "" ] \
   || fail "with no audit.sources the Tapas metrics absence rule must not render"
 [ "$(cfg '.service.telemetry.resource."service.name"')" = '"nebari-audit-collector"' ] \
-  || fail "the audit collector's own metrics must carry service.name nebari-audit-collector, which Mimir stores as job"
+  || fail "the audit collector's own metrics must carry service.name nebari-audit-collector, which Mimir stores in job"
 src_rules_json="$(yq -o json -I0 "$audit_alerts" <<<"$SRC_OUT" | jq -r '.data."nebari-audit.yaml" // ""' | yq -o json -I0 .)"
 src_rule() { jq -c ".groups[].rules[] | select(.uid == \"$1\") | $2" <<<"$src_rules_json"; }
 [ "$(jq -c '[.groups[].rules[].uid]' <<<"$src_rules_json")" \
@@ -1279,7 +1281,7 @@ absence() {
 # absent_over_time over 5m, then 1m pending: fires within 7 minutes of the last sample.
 [ "$(absence nebari-audit-tapas-metrics-missing)" = '["mimir","absent_over_time(tapas_audit_export_oldest_age[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
   || fail "the Tapas metrics absence rule must fire when tapas_audit_export_oldest_age has had no sample for 5 minutes, got $(absence nebari-audit-tapas-metrics-missing)"
-[ "$(absence nebari-audit-collector-metrics-missing)" = '["mimir","absent_over_time(otelcol_process_uptime{job=\"nebari-audit-collector\"}[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
+[ "$(absence nebari-audit-collector-metrics-missing)" = '["mimir","absent_over_time(otelcol_process_uptime{job=~\"(.+/)?nebari-audit-collector\"}[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
   || fail "the collector metrics absence rule must fire when the audit collector's series have had no sample for 5 minutes, got $(absence nebari-audit-collector-metrics-missing)"
 grep -q 'OTEL_' <<<"$(src_rule nebari-audit-tapas-metrics-missing '.annotations.description')" \
   || fail "the Tapas metrics absence rule must say to check that Tapas runs and exports its metrics (OTEL_* settings)"
@@ -1319,8 +1321,8 @@ kc_uids='["nebari-audit-keycloak-rejects","nebari-audit-keycloak-dropped","nebar
 long_uids="$(jq -r '.groups[].rules[].uid | select(length > 40 or (test("^[A-Za-z0-9_-]+$") | not))' <<<"$kc_rules_json")"
 [ -z "$long_uids" ] || fail "Grafana does not start with an alert rule uid of over 40 characters: ${long_uids//$'\n'/, }"
 # Rejects: the collector's rule on the reader's job, with Keycloak's advice.
-kc_uptime_x='otelcol_process_uptime{job="nebari-audit-keycloak-reader"}'
-kc_rejects_x='otelcol_exporter_sent_log_records{job="nebari-audit-keycloak-reader",exporter=~"debug/.+"}'
+kc_uptime_x='otelcol_process_uptime{job=~"(.+/)?nebari-audit-keycloak-reader"}'
+kc_rejects_x='otelcol_exporter_sent_log_records{job=~"(.+/)?nebari-audit-keycloak-reader",exporter=~"debug/.+"}'
 kc_rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${kc_rejects_x} unless ${kc_rejects_x} offset 5m and on (job, instance) (${kc_uptime_x} offset 5m or ${kc_uptime_x} < 600)) or increase(${kc_rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
 [ "$(kc_rule nebari-audit-keycloak-rejects '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')" \
   = "$(jq -cn --arg e "$kc_rejects_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s","OK","Error"]')" ] \
@@ -1329,7 +1331,7 @@ kc_rejects_text="$(kc_rule nebari-audit-keycloak-rejects '.annotations.descripti
 grep -q 'kubectl logs -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-keycloak-reader -c reader' <<<"$kc_rejects_text" \
   && grep -q 'keycloak.unparsed' <<<"$kc_rejects_text" && grep -q 'console format' <<<"$kc_rejects_text" \
   || fail "nebari-audit-keycloak-rejects must say to check Keycloak's log format for keycloak.unparsed, and how to read the reader's record"
-dropped_x='otelcol_exporter_send_failed_log_records{job="nebari-audit-keycloak-reader",exporter=~"otlp_http/audit-loki\\..+",error_permanent="true"}'
+dropped_x='otelcol_exporter_send_failed_log_records{job=~"(.+/)?nebari-audit-keycloak-reader",exporter=~"otlp_http/audit-loki\\..+",error_permanent="true"}'
 dropped_expr="sum by (app, error_type) (label_replace(sum by (exporter, error_type) ( (${dropped_x} unless ${dropped_x} offset 5m and on (job, instance) (${kc_uptime_x} offset 5m or ${kc_uptime_x} < 600)) or increase(${dropped_x}[5m])), \"app\", \"\$1\", \"exporter\", \"otlp_http/audit-loki\\\\.(.+)\"))"
 dropped_rule="$(kc_rule nebari-audit-keycloak-dropped '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')"
 [ "$dropped_rule" = "$(jq -cn --arg e "$dropped_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s","OK","Error"]')" ] \
@@ -1337,13 +1339,13 @@ dropped_rule="$(kc_rule nebari-audit-keycloak-dropped '[(.data[] | select(.refId
 grep -q 'kubectl logs -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-keycloak-reader -c reader' <<<"$(kc_rule nebari-audit-keycloak-dropped '.annotations.description')" \
   || fail "nebari-audit-keycloak-dropped must say how to read the reader's record of the drop"
 [ "$(kc_rule nebari-audit-keycloak-metrics-missing '[(.data[] | select(.refId == "A") | .model.expr), .for, .noDataState]')" \
-  = '["absent_over_time(otelcol_process_uptime{job=\"nebari-audit-keycloak-reader\"}[5m])","1m","OK"]' ] \
+  = '["absent_over_time(otelcol_process_uptime{job=~\"(.+/)?nebari-audit-keycloak-reader\"}[5m])","1m","OK"]' ] \
   || fail "nebari-audit-keycloak-metrics-missing must fire when the reader's metrics stop for 5 minutes"
 # A reader that cannot deliver (the audit Loki gone, or its DNS or egress
 # rule not matching) retries forever and counts nothing: its sending queue
 # then never empties. Fires when a reader's queue has not been empty for 5
 # minutes, then 1m pending.
-stuck_x='otelcol_exporter_queue_size{job="nebari-audit-keycloak-reader",exporter=~"otlp_http/audit-loki\\..+"}'
+stuck_x='otelcol_exporter_queue_size{job=~"(.+/)?nebari-audit-keycloak-reader",exporter=~"otlp_http/audit-loki\\..+"}'
 stuck_expr="max by (app) (label_replace(min_over_time(${stuck_x}[5m]), \"app\", \"\$1\", \"exporter\", \"otlp_http/audit-loki\\\\.(.+)\"))"
 [ "$(kc_rule nebari-audit-keycloak-stuck '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')" \
   = "$(jq -cn --arg e "$stuck_expr" '["mimir",$e,"threshold","A","gt",0,"C","1m","OK","Error"]')" ] \
@@ -1358,7 +1360,7 @@ grep -q '40 log lines a second' <<<"$stuck_text" && grep -q 'containerLogMaxSize
 # node does not let them open, no Keycloak): nothing queues, nothing is
 # rejected or dropped, and their metrics are there. The gauge is 0 then, and
 # always 0 on a node without Keycloak, so the rule takes the highest of all.
-no_log_expr='max(max_over_time(otelcol_fileconsumer_open_files{job="nebari-audit-keycloak-reader"}[10m]))'
+no_log_expr='max(max_over_time(otelcol_fileconsumer_open_files{job=~"(.+/)?nebari-audit-keycloak-reader"}[10m]))'
 [ "$(kc_rule nebari-audit-keycloak-no-log '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')" \
   = "$(jq -cn --arg e "$no_log_expr" '["mimir",$e,"threshold","A","lt",1,"C","1m","OK","Error"]')" ] \
   || fail "nebari-audit-keycloak-no-log must fire when no reader has had a file open for 10 minutes, got $(kc_rule nebari-audit-keycloak-no-log '[.data[0].model.expr, .for, .noDataState]')"

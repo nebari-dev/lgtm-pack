@@ -302,8 +302,9 @@ stopped reporting or a collector nobody scrapes is an alert, within 7 minutes of
 sample. The Tapas one renders only with a source whose `app` is `tapas`, and the collector
 one with any `v1` source: without a source nothing sends, and a deployment that does not list
 Tapas would otherwise get the Tapas alert forever. The audit
-collector's own series carry `job="nebari-audit-collector"` (its `service.name`), which the
-rules and the dashboard match on. The absence rule sees the collector as a whole: one of
+collector's own series carry the job `<namespace>/nebari-audit-collector`: its `service.name`, after
+the pod's namespace, which NIC's collector adds. The rules and the dashboard match it with or
+without the namespace. The absence rule sees the collector as a whole: one of
 several collector pods that stops is not caught while the others report. The rules use the
 names Mimir gives these metrics with its default OTLP settings (no unit or `_total` suffix);
 a Mimir set to add suffixes would leave them with no data, and the absence rules would fire.

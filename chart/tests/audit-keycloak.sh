@@ -248,8 +248,9 @@ wait_for "$LOKI/ready" "the audit Loki" "$NAME-loki"
 start_reader
 
 # Prometheus scrapes the reader every 5 s under the job Mimir stores for it
-# (its service.name), and evaluates the stuck alert's rendered expression.
-JOB="$(yq '.service.telemetry.resource."service.name"' "$WORK/reader/config.yaml")"
+# (<namespace>/<service.name>: NIC's collector adds the pod's namespace), and
+# evaluates the stuck alert's rendered expression.
+JOB="monitoring/$(yq '.service.telemetry.resource."service.name"' "$WORK/reader/config.yaml")"
 # rule_expr <uid>: the rendered rule's query.
 rule_expr() {
   yq 'select(.kind == "ConfigMap" and .metadata.name == "t-nebari-lgtm-pack-audit-alerts") | .data[]' "$WORK/render.yaml" \
@@ -329,7 +330,7 @@ for rule in $(yq '.connectors."routing/keycloak".table[].pipelines[0]' "$WORK/re
 done
 echo "${want_stored} events stored, $(jq '[.[] | select(.expect.kind == "ignore")] | length' "$WORK/plans/step1.json") lines ignored, $(jq '[.[] | select(.expect.kind == "reject")] | length' "$WORK/plans/step1.json") rejected by keycloak.unparsed; the other namespaces, the sidecar, the other pod and the temporary file not read"
 # A line the format does not know is counted where the Keycloak rejects alert
-# looks: the rendered rule's job is the reader's service.name, and its
+# looks: the rendered rule's job ends in the reader's service.name, and its
 # selector and labels applied to the reader's series.
 job="$(yq '.service.telemetry.resource."service.name"' "$WORK/reader/config.yaml")"
 python3 -I - "$(yq 'select(.kind == "ConfigMap" and .metadata.name == "t-nebari-lgtm-pack-audit-alerts") | .data[]' "$WORK/render.yaml" \
@@ -337,7 +338,7 @@ python3 -I - "$(yq 'select(.kind == "ConfigMap" and .metadata.name == "t-nebari-
   "debug/${APP}.keycloak.unparsed" "$APP" keycloak.unparsed "$job" <<'PY' || fail "the Keycloak rejects alert does not select the keycloak.unparsed count of job ${job} as app ${APP}, rule keycloak.unparsed"
 import json, re, sys
 expr, exporter, app, rule, job = json.loads(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
-sel = re.search(r'otelcol_exporter_sent_log_records\{job="%s",exporter=~"([^"]+)"\}' % re.escape(job), expr).group(1)
+sel = re.search(r'otelcol_exporter_sent_log_records\{job=~"\(\.\+/\)\?%s",exporter=~"([^"]+)"\}' % re.escape(job), expr).group(1)
 labels = dict((name, re.sub("^(?:%s)$" % rx.replace("\\\\", "\\"), repl.replace("$1", r"\1"), exporter))
               for name, repl, rx in re.findall(r'"(app|rule)", "(\$1)", "exporter", "([^"]+)"', expr))
 sys.exit(0 if re.fullmatch(sel, exporter) and labels == {"app": app, "rule": rule} else 1)

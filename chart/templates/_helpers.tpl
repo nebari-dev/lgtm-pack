@@ -588,7 +588,7 @@ audit Loki's own answer. The collector's own log is not sampled: by default
 it keeps the first 10 lines with one message in 10 s, and every reject is a
 line with the same message, so most would go unlogged. Call only with audit
 on and a v1 source listed. Its own metrics carry service.name
-nebari-audit-collector, which Mimir stores as their job label: the audit
+nebari-audit-collector, which Mimir stores in their job label: the audit
 dashboard and alerts tell its series from any other collector's by it.
 */}}
 {{- define "nebari-lgtm-pack.audit.collector.config" -}}
