@@ -287,6 +287,9 @@ let one application write under another's name. Call only with audit on.
 {{- if and .Values.audit.sources .Values.audit.collector (not .Values.audit.collector.initContainers) }}
 {{- fail "audit.collector.initContainers must not be empty: the audit collector waits in an init container before it listens, so that its NetworkPolicy applies first" }}
 {{- end }}
+{{- if and .Values.audit.sources .Values.audit.collector (not .Values.audit.collector.metricsScraper) }}
+{{- fail "audit.collector.metricsScraper must not be empty: it names who may scrape the collector's metrics port (8888), and the NetworkPolicy needs a peer for it" }}
+{{- end }}
 {{- end }}
 
 {{/*
@@ -470,7 +473,9 @@ it to the audit Loki. Nothing batches, queues or retries, so a sender gets the
 audit Loki's own answer. The collector's own log is not sampled: by default
 it keeps the first 10 lines with one message in 10 s, and every reject is a
 line with the same message, so most would go unlogged. Call only with audit
-on and a source listed.
+on and a source listed. Its own metrics carry service.name
+nebari-audit-collector, which Mimir stores as their job label: the audit
+dashboard and alerts tell its series from any other collector's by it.
 */}}
 {{- define "nebari-lgtm-pack.audit.collector.config" -}}
 {{- $attributes := include "nebari-lgtm-pack.audit.v1.attributes" . | fromYamlArray -}}
@@ -588,6 +593,7 @@ and the body's hash, which then match those of the event without it.
     "extensions" (list "health_check")
     "pipelines" $pipelines
     "telemetry" (dict
+      "resource" (dict "service.name" "nebari-audit-collector")
       "logs" (dict "encoding" "json" "sampling" (dict "enabled" false))
       "metrics" (dict "level" "detailed" "readers" (list (dict "pull" (dict "exporter" (dict "prometheus" (dict "host" "0.0.0.0" "port" 8888))))))
     )

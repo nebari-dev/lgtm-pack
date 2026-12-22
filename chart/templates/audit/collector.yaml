@@ -62,6 +62,11 @@ spec:
         {{- include "nebari-lgtm-pack.audit.collector.selectorLabels" . | nindent 8 }}
       annotations:
         checksum/config: {{ include "nebari-lgtm-pack.audit.collector.config" . | sha256sum }}
+        # NIC's collector scrapes the collector's own metrics (reject counts,
+        # failed sends) and sends them to Mimir, for the audit dashboard and
+        # alerts. Its NetworkPolicy admits only audit.collector.metricsScraper.
+        prometheus.io/scrape: "true"
+        prometheus.io/port: "8888"
     spec:
       serviceAccountName: {{ $name }}
       automountServiceAccountToken: false

@@ -656,8 +656,35 @@ collector_np='select(.kind == "NetworkPolicy" and .metadata.name == "test-audit-
 [ "$(yq -N "$collector_np | .spec.policyTypes | join(\",\")" <<<"$SRC_OUT")" = "Ingress" ] \
   || fail "the audit collector's NetworkPolicy must restrict ingress"
 [ "$(yq -o json -I0 "$collector_np | .spec.ingress" <<<"$SRC_OUT" | jq -cS .)" \
-  = '[{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"tapas"}}}],"ports":[{"port":4318,"protocol":"TCP"}]},{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other-ns"}}}],"ports":[{"port":4319,"protocol":"TCP"}]}]' ] \
-  || fail "the audit collector's NetworkPolicy must admit each source's namespace to its port only"
+  = '[{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"tapas"}}}],"ports":[{"port":4318,"protocol":"TCP"}]},{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other-ns"}}}],"ports":[{"port":4319,"protocol":"TCP"}]},{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"monitoring"}},"podSelector":{"matchLabels":{"app.kubernetes.io/instance":"opentelemetry-collector","app.kubernetes.io/name":"opentelemetry-collector","component":"agent-collector"}}}],"ports":[{"port":8888,"protocol":"TCP"}]}]' ] \
+  || fail "the audit collector's NetworkPolicy must admit each source's namespace to its port only, and NIC's collector to the metrics port 8888 only"
+
+# Its own metrics (reject counts, failed sends) reach Mimir: NIC's collector
+# scrapes pods annotated prometheus.io/scrape, on the port they name.
+[ "$(jq -c '.metadata.annotations | {"prometheus.io/scrape", "prometheus.io/port"}' <<<"$collector_pod")" \
+  = '{"prometheus.io/scrape":"true","prometheus.io/port":"8888"}' ] \
+  || fail "the audit collector's pods must be annotated for scraping on 8888, got $(jq -c '.metadata.annotations' <<<"$collector_pod")"
+[ "$(jq -r '.spec.containers[0].ports[] | select(.name == "metrics") | .containerPort' <<<"$collector_pod")" = "8888" ] \
+  || fail "the annotated port must be the collector's metrics port"
+[ "$(cfg '.service.telemetry.metrics.readers[0].pull.exporter.prometheus | [.host, .port]')" = '["0.0.0.0",8888]' ] \
+  || fail "the collector must serve its metrics on 0.0.0.0:8888, the port its pods are annotated with"
+# The scraper follows the namespace NIC's collector runs in, and audit.collector.metricsScraper.
+SCRAPE_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json "audit.sources=[{\"namespace\":\"tapas\",\"app\":\"tapas\",\"format\":\"v1\",\"port\":4318}]" \
+  --set otelCollectorOverrides.namespace=obs)"
+[ "$(yq -o json -I0 "$collector_np | .spec.ingress[-1].from[0].namespaceSelector" <<<"$SCRAPE_OUT" | jq -cS .)" \
+  = '{"matchLabels":{"kubernetes.io/metadata.name":"obs"}}' ] \
+  || fail "the metrics scraper's namespace must follow otelCollectorOverrides.namespace"
+SCRAPE_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json "audit.sources=[{\"namespace\":\"tapas\",\"app\":\"tapas\",\"format\":\"v1\",\"port\":4318}]" \
+  --set-json 'audit.collector.metricsScraper={"namespaceSelector":null,"podSelector":{"matchLabels":{"app.kubernetes.io/name":null,"app.kubernetes.io/instance":null,"component":null,"app":"scraper"}}}')"
+[ "$(yq -o json -I0 "$collector_np | .spec.ingress[-1]" <<<"$SCRAPE_OUT" | jq -cS .)" \
+  = '{"from":[{"podSelector":{"matchLabels":{"app":"scraper"}}}],"ports":[{"port":8888,"protocol":"TCP"}]}' ] \
+  || fail "the metrics scraper must follow audit.collector.metricsScraper"
+assert_render_fails "audit.sources without audit.collector.metricsScraper must be refused" \
+  'audit.collector.metricsScraper must not be empty' \
+  --set audit.enabled=true --set-json "audit.sources=[{\"namespace\":\"tapas\",\"app\":\"tapas\",\"format\":\"v1\",\"port\":4318}]" \
+  --set-json 'audit.collector.metricsScraper=null'
 
 # It reads no pod logs with only v1 sources: no host path, no log mount (F8).
 [ "$(jq -c '[.spec.volumes[] | keys[] | select(. != "name")] | unique' <<<"$collector_pod")" = '["configMap"]' ] \
@@ -898,6 +925,156 @@ yq -i 'del(.audit.route)' "$REUSE_CHART/chart/values.yaml"
 NO_ROUTE_OUT="$(helm template test "$REUSE_CHART/chart" --namespace default --set nebariapp.enabled=false \
   --set audit.enabled=true 2>&1)" || fail "a render with audit values and no audit.route must not fail: ${NO_ROUTE_OUT}"
 [ -z "$(yq -N "$route_kinds | .metadata.name" <<<"$NO_ROUTE_OUT")" ] || fail "audit values with no audit.route must render no route"
+
+# --- The audit dashboard and alert rules (audit.enabled, journey 10) ---
+# An operator sees in Grafana when audit events stop going out, are set aside,
+# or are rejected. Both are ConfigMaps that render only with audit.enabled,
+# read metrics from Mimir only, and give Grafana nothing of the audit Loki.
+audit_dash='select(.kind == "ConfigMap" and .metadata.name == "test-nebari-lgtm-pack-audit-dashboard")'
+audit_alerts='select(.kind == "ConfigMap" and .metadata.name == "test-nebari-lgtm-pack-audit-alerts")'
+
+# Off: none of it. (Checked on the default render: Helm template output names no
+# audit metric.)
+assert_not_contains DEFAULT_OUT 'tapas_audit' "audit.enabled=false must render no audit metric"
+[ -z "$(yq -N 'select(.kind == "ConfigMap" and .metadata.labels.grafana_alert != null) | .metadata.name' <<<"$DEFAULT_OUT")" ] \
+  || fail "audit.enabled=false must render no alert rules"
+assert_not_contains DEFAULT_OUT 'nebari-audit' "audit.enabled=false must render no audit dashboard"
+assert_not_contains REUSE_OUT 'tapas_audit' "values without an audit key must render no audit metric"
+
+# On: one dashboard and one rules ConfigMap, from the audit templates, in the
+# namespace Grafana's sidecars watch, and not in the dashboards/ ConfigMap.
+[ "$(yq -o json -I0 "$audit_dash" <<<"$AUDIT_OUT" | jq -c '[.metadata.namespace, .metadata.labels.grafana_dashboard, .metadata.annotations.grafana_folder]')" \
+  = '["default","1","Nebari"]' ] \
+  || fail "audit.enabled=true must render the audit dashboard as a ConfigMap labelled grafana_dashboard in the Nebari folder"
+[ "$(yq -o json -I0 "$audit_alerts" <<<"$AUDIT_OUT" | jq -c '[.metadata.namespace, .metadata.labels.grafana_alert]')" = '["default","1"]' ] \
+  || fail "audit.enabled=true must render the alert rules as a ConfigMap labelled grafana_alert"
+[ -n "$(docs_from AUDIT_OUT '^nebari-lgtm-pack/templates/audit/grafana' | jq -r 'select(.metadata.name == "test-nebari-lgtm-pack-audit-dashboard") | .metadata.name')" ] \
+  || fail "the audit dashboard must come from templates/audit/"
+[ -z "$(yq -N 'select(.kind == "ConfigMap" and .metadata.name == "test-nebari-lgtm-pack-dashboards") | .data | keys | .[] | select(test("audit"))' <<<"$AUDIT_OUT")" ] \
+  || fail "the audit dashboard must not be in the dashboards/ ConfigMap, which renders whatever audit.enabled says"
+
+dash_json="$(yq -o json -I0 "$audit_dash" <<<"$AUDIT_OUT" | jq -r '.data."nebari-audit.json"')"
+jq -e . <<<"$dash_json" >/dev/null || fail "the audit dashboard must be valid JSON"
+[ "$(jq -r '.uid' <<<"$dash_json")" = "nebari-audit" ] || fail "the audit dashboard's uid must be nebari-audit"
+# Mimir only: no Loki data source anywhere in it, the audit Loki's least of all.
+[ "$(jq -c '[.. | objects | select(has("datasource")) | .datasource | if type == "object" then .uid else . end] | unique' <<<"$dash_json")" = '["mimir"]' ] \
+  || fail "every panel and query of the audit dashboard must use the Mimir data source, got $(jq -c '[.. | objects | .datasource? // empty] | unique' <<<"$dash_json")"
+jq -e '[.. | objects | select((.type? // "" | tostring | test("loki"; "i")) or (.uid? // "" | tostring | test("loki"; "i")))] | length == 0' <<<"$dash_json" >/dev/null \
+  || fail "the audit dashboard must have no Loki data source, by type or uid"
+# The six panels, each with a query.
+[ "$(jq -c '[.panels[] | .title]' <<<"$dash_json")" \
+  = '["Rows waiting","Age of the oldest waiting","Failed sends","Set aside","Refused reads","Rejects by app and rule"]' ] \
+  || fail "the audit dashboard must have the six panels, got $(jq -c '[.panels[] | .title]' <<<"$dash_json")"
+jq -e 'all(.panels[]; (.targets | length) > 0 and all(.targets[]; (.expr | length) > 0))' <<<"$dash_json" >/dev/null \
+  || fail "every audit panel must have a query"
+# Metric names as Mimir stores what reaches it over OTLP (no unit or _total
+# suffix, dots to underscores), and only those.
+stored_metrics="otelcol_exporter_send_failed_log_records otelcol_exporter_sent_log_records otelcol_process_uptime tapas_audit_export_failures tapas_audit_export_oldest_age tapas_audit_export_pending tapas_audit_export_set_aside tapas_audit_read_refusals"
+dashboard_metrics="$(tr ' ' '\n' <<<"$stored_metrics" | grep -v '^otelcol_process_uptime$' | xargs)"
+used="$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE '\b(tapas_audit|otelcol)_[a-z_]+' | sort -u | xargs)"
+[ "$used" = "$dashboard_metrics" ] || fail "the audit dashboard must query exactly the stored metrics [${dashboard_metrics}], got [${used}]"
+# The collector's series in the dashboard are the audit collector's only.
+[ -z "$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE 'otelcol_[a-z_]+\{[^}]*\}' | grep -v 'job="nebari-audit-collector"')" ] \
+  || fail "every otelcol_* selector in the audit dashboard must match job=\"nebari-audit-collector\""
+
+rules="$(yq -o json -I0 "$audit_alerts" <<<"$AUDIT_OUT" | jq -r '.data."nebari-audit.yaml" // ""')"
+[ -n "$rules" ] || fail "the alert rules must be in nebari-audit.yaml"
+rules_json="$(yq -o json -I0 . <<<"$rules")"
+rule() { jq -c ".groups[].rules[] | select(.uid == \"$1\") | $2" <<<"$rules_json"; }
+[ "$(jq -c '[.apiVersion, (.groups | length), .groups[0].folder, .groups[0].interval, (.groups[0].rules | map(.uid))]' <<<"$rules_json")" \
+  = '[1,1,"Nebari","1m",["nebari-audit-oldest-waiting","nebari-audit-set-aside","nebari-audit-rejects"]]' ] \
+  || fail "the alert rules must be one group of three in the Nebari folder, evaluated every minute"
+# threshold <uid>: the query, the comparison and the threshold the rule fires on.
+threshold() {
+  rule "$1" '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for]'
+}
+[ "$(threshold nebari-audit-oldest-waiting)" = '["mimir","max(tapas_audit_export_oldest_age)","threshold","A","gt",180,"C","5m"]' ] \
+  || fail "the oldest-waiting rule must fire when the oldest event has waited over 180 s for 5 minutes (journey 10: 10 minutes with the 60 s export and 1m evaluation), got $(threshold nebari-audit-oldest-waiting)"
+[ "$(threshold nebari-audit-set-aside)" = '["mimir","max(tapas_audit_export_set_aside)","threshold","A","gt",0,"C","0s"]' ] \
+  || fail "the set-aside rule must fire as soon as an event is set aside, got $(threshold nebari-audit-set-aside)"
+# Rejects: only the audit collector's debug/<app>.<rule> exporters (its
+# series carry job="nebari-audit-collector"), a series new in the window
+# counted whole, by app and rule.
+rejects_x='otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}'
+rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${rejects_x} unless ${rejects_x} offset 5m) or increase(${rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
+reject_rule="$(threshold nebari-audit-rejects)"
+[ "$reject_rule" = "$(jq -cn --arg e "$rejects_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s"]')" ] \
+  || fail "the rejects rule must fire on any reject the audit collector's debug exporters counted, got ${reject_rule}"
+for uid in nebari-audit-oldest-waiting nebari-audit-set-aside nebari-audit-rejects; do
+  [ "$(rule "$uid" '[.noDataState, .execErrState]')" = '["OK","Error"]' ] \
+    || fail "${uid}: no data (no Tapas, or nothing rejected yet) must be OK, and a failed query an error"
+  [ "$(rule "$uid" '.annotations.description | length > 0')" = "true" ] || fail "${uid}: must say what to do"
+done
+# Each says what to run.
+for uid in nebari-audit-oldest-waiting nebari-audit-set-aside; do
+  grep -q 'javo audit set-aside list' <<<"$(rule "$uid" '.annotations.description')" \
+    || fail "${uid}: must say to run javo audit set-aside list"
+done
+grep -q 'kubectl logs -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-collector -c collector' <<<"$(rule nebari-audit-rejects '.annotations.description')" \
+  || fail "nebari-audit-rejects: must say how to read the collector's record of the reject"
+used="$(jq -r '.groups[].rules[].data[].model.expr // ""' <<<"$rules_json" | grep -oE '\b(tapas_audit|otelcol)_[a-z_]+' | sort -u)"
+[ -z "$(comm -23 <(echo "$used") <(tr ' ' '\n' <<<"$stored_metrics"))" ] \
+  || fail "the alert rules must query only the stored metrics, got: ${used//$'\n'/, }"
+
+# A dead path is not silent (review Important 1). With a source listed, two
+# more rules fire when what the others read stops arriving: Tapas's export
+# gauges, and the audit collector's own series (always there while it runs,
+# unlike its counters, which appear at their first count). Without a source
+# nothing sends either, so neither renders.
+[ "$(rule nebari-audit-tapas-metrics-missing '.uid')" = "" ] \
+  || fail "with no audit.sources the Tapas metrics absence rule must not render"
+[ "$(cfg '.service.telemetry.resource."service.name"')" = '"nebari-audit-collector"' ] \
+  || fail "the audit collector's own metrics must carry service.name nebari-audit-collector, which Mimir stores as job"
+src_rules_json="$(yq -o json -I0 "$audit_alerts" <<<"$SRC_OUT" | jq -r '.data."nebari-audit.yaml" // ""' | yq -o json -I0 .)"
+src_rule() { jq -c ".groups[].rules[] | select(.uid == \"$1\") | $2" <<<"$src_rules_json"; }
+[ "$(jq -c '[.groups[].rules[].uid]' <<<"$src_rules_json")" \
+  = '["nebari-audit-oldest-waiting","nebari-audit-set-aside","nebari-audit-rejects","nebari-audit-tapas-metrics-missing","nebari-audit-collector-metrics-missing"]' ] \
+  || fail "with audit.sources the alert rules must add the two absence rules, got $(jq -c '[.groups[].rules[].uid]' <<<"$src_rules_json")"
+absence() {
+  src_rule "$1" '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]'
+}
+# absent_over_time over 5m, then 1m pending: fires within 7 minutes of the last sample.
+[ "$(absence nebari-audit-tapas-metrics-missing)" = '["mimir","absent_over_time(tapas_audit_export_oldest_age[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
+  || fail "the Tapas metrics absence rule must fire when tapas_audit_export_oldest_age has had no sample for 5 minutes, got $(absence nebari-audit-tapas-metrics-missing)"
+[ "$(absence nebari-audit-collector-metrics-missing)" = '["mimir","absent_over_time(otelcol_process_uptime{job=\"nebari-audit-collector\"}[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
+  || fail "the collector metrics absence rule must fire when the audit collector's series have had no sample for 5 minutes, got $(absence nebari-audit-collector-metrics-missing)"
+grep -q 'OTEL_' <<<"$(src_rule nebari-audit-tapas-metrics-missing '.annotations.description')" \
+  || fail "the Tapas metrics absence rule must say to check that Tapas runs and exports its metrics (OTEL_* settings)"
+grep -q 'audit.collector.metricsScraper' <<<"$(src_rule nebari-audit-collector-metrics-missing '.annotations.description')" \
+  || fail "the collector metrics absence rule must say to check audit.collector.metricsScraper"
+# The three others are the same with and without sources.
+[ "$(jq -c '[.groups[].rules[] | select(.uid | test("missing") | not)]' <<<"$src_rules_json")" = "$(jq -c '[.groups[].rules[]]' <<<"$rules_json")" ] \
+  || fail "audit.sources must not change the other three rules"
+# The Tapas absence rule only with a source whose app is tapas: a deployment
+# that sends from other apps only, or has not listed Tapas yet, would get it
+# forever. The collector absence rule comes with any source; none, with none.
+uids_for() {
+  helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true "$@" \
+    | yq -o json -I0 "$audit_alerts" | jq -r '.data."nebari-audit.yaml" // ""' | yq -o json -I0 . | jq -c '[.groups[].rules[].uid | select(test("missing"))]'
+}
+[ "$(uids_for --set-json 'audit.sources=[{"namespace":"other-ns","app":"other","format":"v1","port":4319}]')" = '["nebari-audit-collector-metrics-missing"]' ] \
+  || fail "sources without app tapas must render the collector absence rule and not the Tapas one"
+[ "$(uids_for --set-json 'audit.sources=[{"namespace":"other-ns","app":"other","format":"v1","port":4319},{"namespace":"tapas","app":"tapas","format":"v1","port":4318}]')" \
+  = '["nebari-audit-tapas-metrics-missing","nebari-audit-collector-metrics-missing"]' ] \
+  || fail "a source with app tapas, in any position, must render both absence rules"
+[ "$(uids_for)" = '[]' ] || fail "with no audit.sources neither absence rule may render"
+
+# Grafana loads the rules before it starts and signs in with nothing to do it:
+# they still load after an admin changes the password in the UI.
+grafana_pod="$(yq -o json -I0 'select(.kind == "Deployment" and .metadata.name == "test-grafana") | .spec.template.spec' <<<"$DEFAULT_OUT")"
+alerts_init="$(jq -c '.initContainers[] | select(.name == "grafana-init-sc-alerts")' <<<"$grafana_pod")"
+[ -n "$alerts_init" ] || fail "Grafana must load alert rules in the init container grafana-init-sc-alerts"
+[ "$(jq -c '[.env[] | select(.name == "LABEL" or .name == "RESOURCE" or .name == "FOLDER" or .name == "METHOD") | .value]' <<<"$alerts_init")" \
+  = '["LIST","grafana_alert","/etc/grafana/provisioning/alerting","configmap"]' ] \
+  || fail "the alert rules init container must list ConfigMaps labelled grafana_alert into Grafana's alerting folder once, got $(jq -c '.env' <<<"$alerts_init")"
+jq -e '[.env[] | select(.name | test("GRAFANA_API|RELOAD"))] | length == 0' <<<"$alerts_init" >/dev/null \
+  || fail "the alert rules init container must not sign in to Grafana"
+jq -e '.restartPolicy == null' <<<"$alerts_init" >/dev/null \
+  || fail "the alert rules init container must run once, before Grafana starts"
+[ -z "$(jq -r '.containers[] | select(.name | test("sc-alerts")) | .name' <<<"$grafana_pod")" ] \
+  || fail "no alerts sidecar may run beside Grafana: it would reload with the admin password"
+[ "$(jq -r '.containers[] | select(.name == "grafana") | .volumeMounts[] | select(.mountPath == "/etc/grafana/provisioning/alerting") | .name' <<<"$grafana_pod")" = "sc-alerts-volume" ] \
+  || fail "Grafana must read the alerting folder the init container writes"
 
 echo "== rendering with the development values =="
 DEV_OUT="$(helm template test "$CHART" --values "$CHART/../dev/values.yaml")"
