@@ -31,13 +31,21 @@ settings are under `lokiAudit.*`; Grafana gets no data source for it.
 
 | Value | Default | Purpose |
 |---|---|---|
-| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, and with `audit.sources` the audit collector. |
+| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, with `audit.sources` the audit collector, and with `audit.route.hostname` the audit route. |
 | `audit.lokiAccess.collector` | pods `app.kubernetes.io/name: audit-collector` of this release | NetworkPolicy peer that may write (port 3100). |
 | `audit.lokiAccess.gateway` | Envoy Gateway's proxies in `envoy-gateway-system` | NetworkPolicy peer that may read (port 3100). |
 | `audit.sources` | `[]` | The applications that may send audit events: `{namespace, app, format, port}` each. With none, the audit collector is not rendered. |
 | `audit.collector.image` | `docker.io/otel/opentelemetry-collector-k8s:0.167.0` | The audit collector's image (`repository`, `tag`). |
 | `audit.collector.resources` | requests 50m CPU and 64Mi, limit 256Mi | The audit collector's container resources. |
 | `audit.collector.initContainers` | `wait-for-network-policy`, busybox `sleep 10` | Run before the collector listens, so its NetworkPolicy applies first. |
+| `audit.route.hostname` | unset | The audit route's own hostname. Unset, no route renders. |
+| `audit.route.issuer` | unset | The token issuer, as in the token's `iss`, for example `https://keycloak.example.com/realms/nebari`. Must be https, with no trailing slash. |
+| `audit.route.allowInsecureIssuer` | `false` | Allow an `http://` issuer and JWKS address. Only for keys fetched over a network you trust, such as an in-cluster test Keycloak. |
+| `audit.route.audience` | `audit` | The audience the token's `aud` must hold. Must be the audience Tapas asks for. |
+| `audit.route.groups` | `[/auditors]` | The token's `groups` claim must hold one of these. Full group paths: see below. |
+| `audit.route.timeout` | `30s` | The route answers 504 after this long (a Gateway API duration above zero). |
+| `audit.route.jwksURI` | `""` (Keycloak's: `<issuer>/protocol/openid-connect/certs`) | Where Envoy fetches the issuer's signing keys. Must be https. |
+| `audit.route.parentRef` | `nebari-gateway` in `envoy-gateway-system`, listener `https` | The Gateway listener the route attaches to. |
 
 The audit Loki's pod first waits in the init container `wait-for-network-policy`, so its
 NetworkPolicy applies before Loki listens. Its image is `docker.io/library/busybox:1.37.0`,
@@ -86,6 +94,79 @@ the refused event's time and its `app`. Its log is not sampled, so every drop ha
 `chart/tests/audit-collector.sh` runs the rendered config in the collector's image, in Docker,
 against the format's test events, a stand-in for the audit Loki and the audit Loki's own image
 and config.
+
+### `audit.route`: who may read the audit Loki
+
+The audit route is the only way to read the audit Loki from outside the cluster. It needs
+Envoy Gateway (v1.9.1 is the version it was tested with): an HTTPRoute on its own hostname
+forwards `GET /loki/api/v1/query_range`, and nothing else, to the audit Loki, behind a
+SecurityPolicy that checks the caller's token. Tapas reads through it (its
+`config.audit.read.url` is `https://<hostname>`).
+
+```yaml
+audit:
+  enabled: true
+  route:
+    hostname: audit.example.com
+    issuer: https://keycloak.example.com/realms/nebari
+    # audience: audit           # the default; must match Tapas's
+    # groups: [/auditors]       # full group paths
+    # timeout: 30s
+```
+
+| Request | Answer |
+|---|---|
+| A token from the issuer, for the audience, whose `groups` holds one of `audit.route.groups` | the audit Loki's answer |
+| No token, or one that fails verification (a changed signature, for example) | 401 |
+| A valid token whose `groups` holds none of the groups | 403 |
+| A valid token for another audience | 403 |
+| Any other path or method | 404 |
+| A query the audit Loki has not answered within `audit.route.timeout` | 504 |
+
+**Groups are full paths.** The Keycloak groups mapper that fills the token's `groups` claim
+must send full group paths (its `full.path` setting on), so the claim holds `/auditors`.
+With bare names, Keycloak writes a subgroup such as `/team-x/auditors` as `auditors`, so a
+subgroup named `auditors` anywhere in the realm would match, and whoever may create
+subgroups could make themselves auditors. The default allows only `/auditors`, and a token
+whose claim holds only the bare name `auditors` is answered 403. A deployment whose mapper
+cannot send full paths sets `audit.route.groups` itself, and accepts that risk.
+
+**The issuer and the signing keys use https.** Envoy fetches the signing keys from
+`audit.route.jwksURI` (by default Keycloak's address under the issuer). Whoever can answer
+that address can supply signing keys, and so any token, so the render refuses an `http://`
+issuer or JWKS address unless `audit.route.allowInsecureIssuer: true` is set; set it only for
+keys fetched over a network you trust, such as an in-cluster test Keycloak. Envoy checks the
+JWKS server's certificate against its own system CA bundle only: when Keycloak's certificate
+comes from a private CA the keys cannot be fetched and every call is answered 401. This chart
+has no setting for a private CA yet.
+
+The route renders only with `audit.enabled` and `audit.route.hostname`. Once
+`audit.route.hostname` or `audit.route.issuer` is set, the render fails, with a message
+naming the value, when:
+
+- the hostname is empty or is not one lowercase DNS name (no scheme, port, path or wildcard);
+- the issuer is empty, is not an https URL or ends with `/` (Keycloak's `iss` has none, so every
+  token would be refused), or the JWKS address is not an https URL (http with
+  `audit.route.allowInsecureIssuer`);
+- the audience is empty or not a single name;
+- `groups` is not a list of one or more names;
+- the timeout is not a Gateway API duration above zero (Gateway API reads zero as no timeout);
+- `parentRef` is empty.
+
+Envoy Gateway would otherwise check no issuer, or no audience, and the route would let
+through tokens it should not, or the route would be refused later, when it is applied. The audit Loki's NetworkPolicy must admit the gateway's proxies
+(`audit.lokiAccess.gateway`), and the Gateway listener named in `audit.route.parentRef` must
+admit routes from the release's namespace and serve the hostname.
+
+Keep `audit.route.timeout` above the audit Loki's own query timeout
+(`lokiAudit.loki.limits_config.query_timeout`, 25s), so that Loki answers a slow query
+itself, and Tapas's time per query below it.
+
+**When an auditor is told they are not an auditor.** Compare the two audience values first:
+`audit.route.audience` here and the audience Tapas asks for (its `audit` entry in
+`agentTokens.services` and `config.audit.read.service`). A token for another audience is
+answered 403, the same answer as a token outside the group, so when the two differ every
+auditor is told they are not one. Only then check the person's groups.
 
 ## `mimir` — monolithic Mimir
 

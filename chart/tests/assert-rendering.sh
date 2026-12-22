@@ -744,6 +744,141 @@ for port in 0 80 1023 65536 8888 13133 4318.5 '"4318"' null; do
     --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas v1 "$port")]"
 done
 
+# --- The audit route (audit.route) ---
+# The only way to read the audit Loki from outside: one path, one method, on a
+# hostname of its own, with a token from the issuer, for the audience, that
+# names one of the auditor groups (Q42, 2F4). Shapes from Envoy Gateway v1.9.1.
+route_kinds='select(.kind == "HTTPRoute" or .kind == "SecurityPolicy")'
+
+# No hostname (the default) renders no route, with audit off or on.
+for mode_out in DEFAULT_OUT AUDIT_OUT SRC_OUT; do
+  [ -z "$(yq -N "$route_kinds | .metadata.name" <<<"${!mode_out}")" ] \
+    || fail "${mode_out}: with no audit.route.hostname no audit route may render"
+done
+
+ROUTE_ARGS=(--set audit.enabled=true --set audit.route.hostname=audit.example.test
+  --set audit.route.issuer=https://keycloak.example.test/realms/nebari)
+ROUTE_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false "${ROUTE_ARGS[@]}")"
+[ "$(yq -N "$route_kinds | .kind + \"/\" + .metadata.namespace + \"/\" + .metadata.name" <<<"$ROUTE_OUT" | sort | xargs)" \
+  = "HTTPRoute/default/test-audit-loki SecurityPolicy/default/test-audit-loki" ] \
+  || fail "audit.route.hostname must render one HTTPRoute and one SecurityPolicy, test-audit-loki, in the audit Loki's namespace"
+[ "$(docs_from ROUTE_OUT '^nebari-lgtm-pack/templates/audit/route.yaml$' | jq -r '.kind' | sort | xargs)" = "HTTPRoute SecurityPolicy" ] \
+  || fail "the audit route must come from templates/audit/route.yaml"
+http_route="$(yq -o json -I0 'select(.kind == "HTTPRoute" and .metadata.name == "test-audit-loki")' <<<"$ROUTE_OUT")"
+policy="$(yq -o json -I0 'select(.kind == "SecurityPolicy" and .metadata.name == "test-audit-loki")' <<<"$ROUTE_OUT")"
+# route_is <json> <jq path> <expected compact JSON> <message>
+route_is() {
+  local got; got="$(jq -cS "$2" <<<"$1")"
+  [ "$got" = "$(jq -cS . <<<"$3")" ] || fail "$4, got ${got}"
+}
+route_is "$http_route" '.apiVersion' '"gateway.networking.k8s.io/v1"' "the audit route must be a Gateway API v1 HTTPRoute"
+route_is "$policy" '.apiVersion' '"gateway.envoyproxy.io/v1alpha1"' "the audit route's check must be an Envoy Gateway SecurityPolicy"
+route_is "$http_route" '.spec.hostnames' '["audit.example.test"]' "the audit route must answer only on audit.route.hostname"
+route_is "$http_route" '.spec.parentRefs' '[{"name":"nebari-gateway","namespace":"envoy-gateway-system","sectionName":"https"}]' \
+  "the audit route must attach to Nebari's gateway's https listener by default"
+# Exactly one rule: GET on the exact query_range path. Anything else has no route: 404.
+route_is "$http_route" '.spec.rules | length' '1' "the audit route must have exactly one rule"
+route_is "$http_route" '.spec.rules[0].matches' '[{"path":{"type":"Exact","value":"/loki/api/v1/query_range"},"method":"GET"}]' \
+  "the audit route must match only GET /loki/api/v1/query_range, exactly"
+route_is "$http_route" '.spec.rules[0].timeouts' '{"request":"30s"}' "the audit route must have an explicit 30s request timeout"
+route_is "$http_route" '.spec.rules[0] | keys' '["backendRefs","matches","timeouts"]' \
+  "the audit route's rule must not rewrite, redirect or add filters"
+# Its backend is the audit Loki's own Service and HTTP port.
+route_is "$http_route" '.spec.rules[0].backendRefs' '[{"name":"test-audit-loki","port":3100}]' \
+  "the audit route must forward to the audit Loki's Service on its HTTP port"
+[ "$(yq -N 'select(.kind == "Service" and .metadata.name == "test-audit-loki") | .metadata.namespace + " " + (.spec.ports[] | select(.name == "http-metrics") | .port | tostring)' <<<"$ROUTE_OUT")" = "default 3100" ] \
+  || fail "the audit route's backend must be a Service the audit Loki renders, with port 3100"
+# The check: a JWT from the issuer, for the audience, and one of the groups.
+route_is "$policy" '.spec.targetRefs' '[{"group":"gateway.networking.k8s.io","kind":"HTTPRoute","name":"test-audit-loki"}]' \
+  "the audit route's SecurityPolicy must target exactly the audit route"
+route_is "$policy" '.spec | keys' '["authorization","jwt","targetRefs"]' \
+  "the audit route's SecurityPolicy must hold only the JWT check and the authorization"
+route_is "$policy" '.spec.jwt' '{"providers":[{"name":"audit","issuer":"https://keycloak.example.test/realms/nebari","audiences":["audit"],"remoteJWKS":{"uri":"https://keycloak.example.test/realms/nebari/protocol/openid-connect/certs"}}]}' \
+  "the audit route must require a JWT from audit.route.issuer for the audience audit, keys from the issuer's JWKS, never optional"
+route_is "$policy" '.spec.authorization' '{"defaultAction":"Deny","rules":[{"name":"auditors","action":"Allow","principal":{"jwt":{"provider":"audit","claims":[{"name":"groups","valueType":"StringArray","values":["/auditors"]}]}}}]}' \
+  "the audit route must deny by default and allow only a groups claim that holds the full group path /auditors"
+
+# Every setting follows its value.
+OVR_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false "${ROUTE_ARGS[@]}" \
+  --set audit.route.audience=audit-read --set-json 'audit.route.groups=["/org/auditors"]' --set audit.route.timeout=45s \
+  --set audit.route.jwksURI=https://keys.example.test/jwks.json \
+  --set-json 'audit.route.parentRef={"name":"gw","namespace":"gw-ns","sectionName":"audit"}')"
+ovr_route="$(yq -o json -I0 'select(.kind == "HTTPRoute")' <<<"$OVR_OUT")"
+ovr_policy="$(yq -o json -I0 'select(.kind == "SecurityPolicy")' <<<"$OVR_OUT")"
+route_is "$ovr_route" '.spec.parentRefs' '[{"name":"gw","namespace":"gw-ns","sectionName":"audit"}]' "audit.route.parentRef must set the route's parent"
+route_is "$ovr_route" '.spec.rules[0].timeouts.request' '"45s"' "audit.route.timeout must set the route's request timeout"
+route_is "$ovr_policy" '.spec.jwt.providers[0].audiences' '["audit-read"]' "audit.route.audience must set the required audience"
+route_is "$ovr_policy" '.spec.jwt.providers[0].remoteJWKS.uri' '"https://keys.example.test/jwks.json"' "audit.route.jwksURI must replace the issuer's JWKS address"
+route_is "$ovr_policy" '.spec.authorization.rules[0].principal.jwt.claims[0].values' '["/org/auditors"]' "audit.route.groups must set the allowed groups"
+# Keycloak's iss has no trailing slash, and Envoy compares the issuer exactly:
+# an issuer written with one would give every auditor a 401.
+assert_render_fails "an audit.route.issuer with a trailing slash must be refused" \
+  'audit.route.issuer must not end with "/"' "${ROUTE_ARGS[@]}" \
+  --set audit.route.issuer=https://keycloak.example.test/realms/nebari/
+
+# A route without its check can never render (2F4).
+assert_render_fails "an empty audit.route.hostname must be refused" \
+  'audit.route.hostname must not be empty' --set audit.enabled=true --set audit.route.hostname= \
+  --set audit.route.issuer=https://keycloak.example.test/realms/nebari
+assert_render_fails "audit.route.issuer without a hostname must be refused" \
+  'audit.route.hostname must not be empty' --set audit.enabled=true --set audit.route.issuer=https://keycloak.example.test/realms/nebari
+assert_render_fails "an audit route with no issuer must be refused" \
+  'audit.route.issuer must not be empty' --set audit.enabled=true --set audit.route.hostname=audit.example.test
+assert_render_fails "an empty audit.route.issuer must be refused" \
+  'audit.route.issuer must not be empty' "${ROUTE_ARGS[@]}" --set audit.route.issuer=
+assert_render_fails "an empty audit.route.groups must be refused" \
+  'audit.route.groups must be a list of one or more group names' "${ROUTE_ARGS[@]}" --set-json 'audit.route.groups=[]'
+assert_render_fails "audit.route.groups as null must be refused" \
+  'audit.route.groups must be a list of one or more group names' "${ROUTE_ARGS[@]}" --set-json 'audit.route.groups=null'
+assert_render_fails "audit.route.groups as a string must be refused" \
+  'audit.route.groups must be a list of one or more group names' "${ROUTE_ARGS[@]}" --set audit.route.groups=auditors
+assert_render_fails "an empty group name must be refused" \
+  'audit.route.groups must be a list of one or more group names' "${ROUTE_ARGS[@]}" --set-json 'audit.route.groups=["auditors",""]'
+# With no audience Envoy Gateway checks none, so any token from the issuer would do.
+assert_render_fails "an empty audit.route.audience must be refused" \
+  'audit.route.audience must not be empty' "${ROUTE_ARGS[@]}" --set audit.route.audience=
+for timeout in '' 0 30 '30 s' 1d 0s 0ms 0h0m; do
+  assert_render_fails "audit.route.timeout [${timeout}] must be refused" \
+    'audit.route.timeout must be a Gateway API duration' "${ROUTE_ARGS[@]}" --set-string "audit.route.timeout=${timeout}"
+done
+# The signing keys come over https; http only with audit.route.allowInsecureIssuer.
+assert_render_fails "an http audit.route.issuer must be refused" \
+  'audit.route.issuer must be an https URL.*allowInsecureIssuer: true' "${ROUTE_ARGS[@]}" \
+  --set audit.route.issuer=http://keycloak.example.test/realms/nebari
+assert_render_fails "an http audit.route.jwksURI must be refused" \
+  'audit.route.jwksURI must be an https URL.*allowInsecureIssuer: true' "${ROUTE_ARGS[@]}" \
+  --set audit.route.jwksURI=http://keys.example.test/jwks.json
+assert_render_fails "an audit.route.jwksURI that is not a URL must be refused" \
+  'audit.route.jwksURI must be an https URL' "${ROUTE_ARGS[@]}" --set audit.route.jwksURI=keys
+assert_render_fails "an audit.route.issuer that is not a URL must be refused, even with allowInsecureIssuer" \
+  'audit.route.issuer must be an https URL' "${ROUTE_ARGS[@]}" --set audit.route.issuer=keycloak --set audit.route.allowInsecureIssuer=true
+INSECURE_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false "${ROUTE_ARGS[@]}" \
+  --set audit.route.issuer=http://keycloak.keycloak.svc:8080/realms/nebari --set audit.route.allowInsecureIssuer=true)"
+route_is "$(yq -o json -I0 'select(.kind == "SecurityPolicy")' <<<"$INSECURE_OUT")" '.spec.jwt.providers[0] | [.issuer, .remoteJWKS.uri]' \
+  '["http://keycloak.keycloak.svc:8080/realms/nebari","http://keycloak.keycloak.svc:8080/realms/nebari/protocol/openid-connect/certs"]' \
+  "an http issuer must render with audit.route.allowInsecureIssuer: true"
+# Values that cannot work get the chart's own message, not a later refusal.
+for hostname in https://audit.example.test ' ' '*.example.test' Audit.Example.Test audit.example.test:443 audit.example.test/x; do
+  assert_render_fails "audit.route.hostname [${hostname}] must be refused" \
+    'audit.route.hostname must be one lowercase DNS name' "${ROUTE_ARGS[@]}" --set-string "audit.route.hostname=${hostname}"
+done
+assert_render_fails "a list as audit.route.audience must be refused" \
+  'audit.route.audience must be one audience name' "${ROUTE_ARGS[@]}" --set-json 'audit.route.audience=["a","b"]'
+assert_render_fails "a group name of only spaces must be refused" \
+  'audit.route.groups must be a list of one or more group names' "${ROUTE_ARGS[@]}" --set-json 'audit.route.groups=[" "]'
+# With audit off, the route's values render nothing.
+OFF_ROUTE_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false \
+  --set audit.route.hostname=audit.example.test --set audit.route.issuer=https://keycloak.example.test/realms/nebari)"
+[ -z "$(yq -N "$route_kinds | .metadata.name" <<<"$OFF_ROUTE_OUT")" ] || fail "with audit.enabled=false the audit route must not render"
+
+# With the route, everything outside the audit objects is still byte for byte the same.
+ROUTE_SAME_ON="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set grafana.adminPassword=fixed-for-diff \
+  "${ROUTE_ARGS[@]}" --set-json "audit.sources=${SOURCES}")"
+diff <(docs_except ROUTE_SAME_ON "$AUDIT_SOURCES") <(docs_except SAME_OFF '^$') >/dev/null \
+  || fail "audit.route must leave every object outside the audit ones byte for byte the same"
+dupes="$(yq -N '.kind + "/" + (.metadata.namespace // "") + "/" + .metadata.name' <<<"$ROUTE_SAME_ON" | sort | uniq -d)"
+[ -z "$dupes" ] || fail "with audit.route no two objects may share kind, namespace and name: ${dupes//$'\n'/, }"
+
 # `helm upgrade --reuse-values` from 0.3.2 replaces this chart's defaults with
 # the old release's, which have no audit or lokiAudit key. That must render
 # nothing new and not fail (Helm leaves a dependency on when its condition key
@@ -756,6 +891,13 @@ REUSE_OUT="$(helm template test "$REUSE_CHART/chart" --namespace default --set n
   --set grafana.adminPassword=fixed-for-diff 2>&1)" || fail "a render with 0.3.2's values must not fail: ${REUSE_OUT}"
 diff <(yq -o json -I0 'select(.kind != null)' <<<"$REUSE_OUT") <(yq -o json -I0 'select(.kind != null)' <<<"$SAME_OFF") >/dev/null \
   || fail "a render with 0.3.2's values must render exactly what audit.enabled=false renders"
+
+# Reused from a release with audit and no audit.route: no route, and no failure.
+cp "$CHART/values.yaml" "$REUSE_CHART/chart/values.yaml"
+yq -i 'del(.audit.route)' "$REUSE_CHART/chart/values.yaml"
+NO_ROUTE_OUT="$(helm template test "$REUSE_CHART/chart" --namespace default --set nebariapp.enabled=false \
+  --set audit.enabled=true 2>&1)" || fail "a render with audit values and no audit.route must not fail: ${NO_ROUTE_OUT}"
+[ -z "$(yq -N "$route_kinds | .metadata.name" <<<"$NO_ROUTE_OUT")" ] || fail "audit values with no audit.route must render no route"
 
 echo "== rendering with the development values =="
 DEV_OUT="$(helm template test "$CHART" --values "$CHART/../dev/values.yaml")"

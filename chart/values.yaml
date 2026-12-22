@@ -499,6 +499,54 @@ audit:
             memory: 8Mi
           limits:
             memory: 16Mi
+  # The audit route (templates/audit/route.yaml): the only way to read the audit
+  # Loki from outside the cluster. An Envoy Gateway HTTPRoute on a hostname of
+  # its own forwards GET /loki/api/v1/query_range, and nothing else, to the
+  # audit Loki, behind a SecurityPolicy that requires a JWT from issuer whose
+  # aud holds audience and whose groups claim holds one of groups. No token,
+  # or one that fails verification, is 401; a valid token outside the groups is
+  # 403, and so is a token for another audience; any other path or method is
+  # 404. Tapas reads it as config.audit.read.url.
+  # The route renders only when hostname is set (with audit.enabled). Once
+  # hostname or issuer is set, the render fails when hostname, issuer,
+  # audience, groups, timeout or parentRef is empty or cannot work, so the
+  # route never renders without its check.
+  route:
+    # hostname: audit.example.com
+    # The issuer's URL, as it appears in the token's iss claim, for example
+    # https://keycloak.example.com/realms/nebari. Must be https, with no
+    # trailing slash.
+    # issuer: ""
+    # Allow an http issuer and jwksURI. Only for keys fetched over a network
+    # you trust, such as an in-cluster test Keycloak: whoever can answer an
+    # http JWKS address can supply signing keys, and so any token.
+    allowInsecureIssuer: false
+    # Must be the audience Tapas asks for (agentTokens.services[audit] and
+    # config.audit.read.service). If they differ, auditors are told they are
+    # not auditors (403).
+    audience: audit
+    # Full group paths: the Keycloak groups mapper must send them (full.path
+    # on). With bare names, a subgroup named auditors anywhere in the realm
+    # would match. A deployment whose mapper cannot send full paths sets this
+    # list itself.
+    groups:
+      - /auditors
+    # The route answers 504 after this long. Keep it above the audit Loki's
+    # lokiAudit.loki.limits_config.query_timeout (25s), and Tapas's time per
+    # window below it. A Gateway API duration, such as 30s or 1m.
+    timeout: 30s
+    # Where Envoy fetches the issuer's signing keys. Empty means Keycloak's:
+    # <issuer>/protocol/openid-connect/certs. Must be https. Envoy checks its
+    # certificate against its own system CA bundle only: under a private CA
+    # the keys cannot be fetched and every call is 401. This chart has no
+    # setting for a private CA yet.
+    jwksURI: ""
+    # The Gateway listener the route attaches to. The listener must admit
+    # routes from this release's namespace and serve the hostname.
+    parentRef:
+      name: nebari-gateway
+      namespace: envoy-gateway-system
+      sectionName: https
 
 # All values under this key are passed to the audit Loki, the same loki
 # subchart as above under another name. Rendered only with audit.enabled.
