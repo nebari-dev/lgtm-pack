@@ -970,12 +970,17 @@ jq -e 'all(.panels[]; (.targets | length) > 0 and all(.targets[]; (.expr | lengt
 # Metric names as Mimir stores what reaches it over OTLP (no unit or _total
 # suffix, dots to underscores), and only those.
 stored_metrics="otelcol_exporter_send_failed_log_records otelcol_exporter_sent_log_records otelcol_process_uptime tapas_audit_export_failures tapas_audit_export_oldest_age tapas_audit_export_pending tapas_audit_export_set_aside tapas_audit_read_refusals"
-dashboard_metrics="$(tr ' ' '\n' <<<"$stored_metrics" | grep -v '^otelcol_process_uptime$' | xargs)"
 used="$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE '\b(tapas_audit|otelcol)_[a-z_]+' | sort -u | xargs)"
-[ "$used" = "$dashboard_metrics" ] || fail "the audit dashboard must query exactly the stored metrics [${dashboard_metrics}], got [${used}]"
+[ "$used" = "$stored_metrics" ] || fail "the audit dashboard must query exactly the stored metrics [${stored_metrics}], got [${used}]"
 # The collector's series in the dashboard are the audit collector's only.
 [ -z "$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE 'otelcol_[a-z_]+\{[^}]*\}' | grep -v 'job="nebari-audit-collector"')" ] \
   || fail "every otelcol_* selector in the audit dashboard must match job=\"nebari-audit-collector\""
+# Its counters: a new series counts whole only if the collector's metrics had
+# no gap or it is young, so old counts do not show again after a gap.
+uptime_x='otelcol_process_uptime{job="nebari-audit-collector"}'
+jq -e --arg g " and on (job, instance) (${uptime_x} offset \$__rate_interval or ${uptime_x} < \$__rate_interval_ms / 1000 + 300)) or increase(" \
+  '[.panels[].targets[].expr | select(contains("otelcol_"))] | length == 2 and all(.[]; contains($g))' <<<"$dash_json" >/dev/null \
+  || fail "the audit dashboard's otelcol_* counters must count a new series whole only when the collector's uptime was there a window ago or is young"
 
 rules="$(yq -o json -I0 "$audit_alerts" <<<"$AUDIT_OUT" | jq -r '.data."nebari-audit.yaml" // ""')"
 [ -n "$rules" ] || fail "the alert rules must be in nebari-audit.yaml"
@@ -994,9 +999,10 @@ threshold() {
   || fail "the set-aside rule must fire as soon as an event is set aside, got $(threshold nebari-audit-set-aside)"
 # Rejects: only the audit collector's debug/<app>.<rule> exporters (its
 # series carry job="nebari-audit-collector"), a series new in the window
-# counted whole, by app and rule.
+# counted whole (but not one that is back after a gap in the collector's
+# metrics), by app and rule.
 rejects_x='otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}'
-rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${rejects_x} unless ${rejects_x} offset 5m) or increase(${rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
+rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${rejects_x} unless ${rejects_x} offset 5m and on (job, instance) (${uptime_x} offset 5m or ${uptime_x} < 600)) or increase(${rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
 reject_rule="$(threshold nebari-audit-rejects)"
 [ "$reject_rule" = "$(jq -cn --arg e "$rejects_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s"]')" ] \
   || fail "the rejects rule must fire on any reject the audit collector's debug exporters counted, got ${reject_rule}"

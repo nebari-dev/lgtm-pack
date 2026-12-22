@@ -200,7 +200,10 @@ for the audit Loki.
 | Audit collector metrics are missing (with a source listed) | Mimir has had none of the audit collector's own series for 5 minutes, for 1 minute | check that the audit collector runs, and that NIC's collector pods match `audit.collector.metricsScraper` and scrape annotated pods |
 
 The first three read no data as nothing to report: a quiet export, or nothing rejected since
-the collector started. The two absence rules cover the paths themselves, so a Tapas that
+the collector started. After a gap in the collector's metrics (Mimir or the scrape was down) the
+rejects rule does not alert again on old rejects, but it also misses rejects from during the
+gap, unless the collector started in the last 10 minutes: after an outage, check the
+collector's log. The two absence rules cover the paths themselves, so a Tapas that
 stopped reporting or a collector nobody scrapes is an alert, within 7 minutes of the last
 sample. The Tapas one renders only with a source whose `app` is `tapas`, and the collector
 one with any source: without a source nothing sends, and a deployment that does not list

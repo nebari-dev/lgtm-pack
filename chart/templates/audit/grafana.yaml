@@ -128,9 +128,13 @@ data:
                 `javo audit set-aside discard`. Dashboard: Nebari Audit Export.
           # A rejects counter appears at the collector's first reject of that
           # app and rule, so increase() alone would miss it: a series new in
-          # the last 5 minutes counts with its whole value. job is the audit
-          # collector's service.name; app has no dot (a DNS label), so the
-          # exporter name splits at its first dot.
+          # the last 5 minutes counts with its whole value. Not after a gap in
+          # the collector's metrics, when old series look new: only if its
+          # uptime was there 5 minutes ago (no gap) or is under 10 minutes (it
+          # just started). A first reject during a gap is missed. job is the
+          # audit collector's service.name, instance is new at each start; app
+          # has no dot (a DNS label), so the exporter name splits at its first
+          # dot.
           - uid: nebari-audit-rejects
             title: Audit events were rejected
             condition: C
@@ -144,7 +148,9 @@ data:
                   expr: >-
                     sum by (app, rule) (label_replace(label_replace(sum by (exporter) (
                     (otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}
-                    unless otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"} offset 5m)
+                    unless otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"} offset 5m
+                    and on (job, instance) (otelcol_process_uptime{job="nebari-audit-collector"} offset 5m
+                    or otelcol_process_uptime{job="nebari-audit-collector"} < 600))
                     or increase(otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}[5m])),
                     "app", "$1", "exporter", "debug/([^.]+)\\..+"),
                     "rule", "$1", "exporter", "debug/[^.]+\\.(.+)"))
