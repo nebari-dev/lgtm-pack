@@ -972,12 +972,14 @@ jq -e 'all(.panels[]; (.targets | length) > 0 and all(.targets[]; (.expr | lengt
 stored_metrics="otelcol_exporter_send_failed_log_records otelcol_exporter_sent_log_records otelcol_process_uptime tapas_audit_export_failures tapas_audit_export_oldest_age tapas_audit_export_pending tapas_audit_export_set_aside tapas_audit_read_refusals"
 used="$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE '\b(tapas_audit|otelcol)_[a-z_]+' | sort -u | xargs)"
 [ "$used" = "$stored_metrics" ] || fail "the audit dashboard must query exactly the stored metrics [${stored_metrics}], got [${used}]"
-# The collector's series in the dashboard are the audit collector's only.
-[ -z "$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE 'otelcol_[a-z_]+\{[^}]*\}' | grep -v 'job="nebari-audit-collector"')" ] \
-  || fail "every otelcol_* selector in the audit dashboard must match job=\"nebari-audit-collector\""
+# The collector's series in the dashboard are the audit collector's only. NIC's
+# collector adds the pod's namespace (service.namespace), so Mimir stores the
+# job as <namespace>/<service.name>; without that it is the bare service.name.
+[ -z "$(jq -r '.panels[].targets[].expr' <<<"$dash_json" | grep -oE 'otelcol_[a-z_]+\{[^}]*\}' | grep -vF 'job=~"(.+/)?nebari-audit-collector"')" ] \
+  || fail "every otelcol_* selector in the audit dashboard must match the job nebari-audit-collector, with or without a namespace before it"
 # Its counters: a new series counts whole only if the collector's metrics had
 # no gap or it is young, so old counts do not show again after a gap.
-uptime_x='otelcol_process_uptime{job="nebari-audit-collector"}'
+uptime_x='otelcol_process_uptime{job=~"(.+/)?nebari-audit-collector"}'
 jq -e --arg g " and on (job, instance) (${uptime_x} offset \$__rate_interval or ${uptime_x} < \$__rate_interval_ms / 1000 + 300)) or increase(" \
   '[.panels[].targets[].expr | select(contains("otelcol_"))] | length == 2 and all(.[]; contains($g))' <<<"$dash_json" >/dev/null \
   || fail "the audit dashboard's otelcol_* counters must count a new series whole only when the collector's uptime was there a window ago or is young"
@@ -998,10 +1000,10 @@ threshold() {
 [ "$(threshold nebari-audit-set-aside)" = '["mimir","max(tapas_audit_export_set_aside)","threshold","A","gt",0,"C","0s"]' ] \
   || fail "the set-aside rule must fire as soon as an event is set aside, got $(threshold nebari-audit-set-aside)"
 # Rejects: only the audit collector's debug/<app>.<rule> exporters (its
-# series carry job="nebari-audit-collector"), a series new in the window
+# series carry job="<namespace>/nebari-audit-collector"), a series new in the window
 # counted whole (but not one that is back after a gap in the collector's
 # metrics), by app and rule.
-rejects_x='otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}'
+rejects_x='otelcol_exporter_sent_log_records{job=~"(.+/)?nebari-audit-collector",exporter=~"debug/.+"}'
 rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${rejects_x} unless ${rejects_x} offset 5m and on (job, instance) (${uptime_x} offset 5m or ${uptime_x} < 600)) or increase(${rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
 reject_rule="$(threshold nebari-audit-rejects)"
 [ "$reject_rule" = "$(jq -cn --arg e "$rejects_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s"]')" ] \
@@ -1030,7 +1032,7 @@ used="$(jq -r '.groups[].rules[].data[].model.expr // ""' <<<"$rules_json" | gre
 [ "$(rule nebari-audit-tapas-metrics-missing '.uid')" = "" ] \
   || fail "with no audit.sources the Tapas metrics absence rule must not render"
 [ "$(cfg '.service.telemetry.resource."service.name"')" = '"nebari-audit-collector"' ] \
-  || fail "the audit collector's own metrics must carry service.name nebari-audit-collector, which Mimir stores as job"
+  || fail "the audit collector's own metrics must carry service.name nebari-audit-collector, which Mimir stores in job"
 src_rules_json="$(yq -o json -I0 "$audit_alerts" <<<"$SRC_OUT" | jq -r '.data."nebari-audit.yaml" // ""' | yq -o json -I0 .)"
 src_rule() { jq -c ".groups[].rules[] | select(.uid == \"$1\") | $2" <<<"$src_rules_json"; }
 [ "$(jq -c '[.groups[].rules[].uid]' <<<"$src_rules_json")" \
@@ -1042,7 +1044,7 @@ absence() {
 # absent_over_time over 5m, then 1m pending: fires within 7 minutes of the last sample.
 [ "$(absence nebari-audit-tapas-metrics-missing)" = '["mimir","absent_over_time(tapas_audit_export_oldest_age[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
   || fail "the Tapas metrics absence rule must fire when tapas_audit_export_oldest_age has had no sample for 5 minutes, got $(absence nebari-audit-tapas-metrics-missing)"
-[ "$(absence nebari-audit-collector-metrics-missing)" = '["mimir","absent_over_time(otelcol_process_uptime{job=\"nebari-audit-collector\"}[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
+[ "$(absence nebari-audit-collector-metrics-missing)" = '["mimir","absent_over_time(otelcol_process_uptime{job=~\"(.+/)?nebari-audit-collector\"}[5m])","threshold","A","gt",0,"C","1m","OK","Error"]' ] \
   || fail "the collector metrics absence rule must fire when the audit collector's series have had no sample for 5 minutes, got $(absence nebari-audit-collector-metrics-missing)"
 grep -q 'OTEL_' <<<"$(src_rule nebari-audit-tapas-metrics-missing '.annotations.description')" \
   || fail "the Tapas metrics absence rule must say to check that Tapas runs and exports its metrics (OTEL_* settings)"

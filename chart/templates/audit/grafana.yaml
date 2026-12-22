@@ -132,7 +132,9 @@ data:
           # the collector's metrics, when old series look new: only if its
           # uptime was there 5 minutes ago (no gap) or is under 10 minutes (it
           # just started). A first reject during a gap is missed. job is the
-          # audit collector's service.name, instance is new at each start; app
+          # audit collector's service.name, after the pod's namespace and a
+          # slash where NIC's collector scrapes it (its k8sattributes sets
+          # service.namespace); instance is new at each start; app
           # has no dot (a DNS label), so the exporter name splits at its first
           # dot.
           - uid: nebari-audit-rejects
@@ -147,11 +149,11 @@ data:
                   datasource: {type: prometheus, uid: mimir}
                   expr: >-
                     sum by (app, rule) (label_replace(label_replace(sum by (exporter) (
-                    (otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}
-                    unless otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"} offset 5m
-                    and on (job, instance) (otelcol_process_uptime{job="nebari-audit-collector"} offset 5m
-                    or otelcol_process_uptime{job="nebari-audit-collector"} < 600))
-                    or increase(otelcol_exporter_sent_log_records{job="nebari-audit-collector",exporter=~"debug/.+"}[5m])),
+                    (otelcol_exporter_sent_log_records{job=~"(.+/)?nebari-audit-collector",exporter=~"debug/.+"}
+                    unless otelcol_exporter_sent_log_records{job=~"(.+/)?nebari-audit-collector",exporter=~"debug/.+"} offset 5m
+                    and on (job, instance) (otelcol_process_uptime{job=~"(.+/)?nebari-audit-collector"} offset 5m
+                    or otelcol_process_uptime{job=~"(.+/)?nebari-audit-collector"} < 600))
+                    or increase(otelcol_exporter_sent_log_records{job=~"(.+/)?nebari-audit-collector",exporter=~"debug/.+"}[5m])),
                     "app", "$1", "exporter", "debug/([^.]+)\\..+"),
                     "rule", "$1", "exporter", "debug/[^.]+\\.(.+)"))
                   instant: true
@@ -231,7 +233,7 @@ data:
                 model:
                   refId: A
                   datasource: {type: prometheus, uid: mimir}
-                  expr: absent_over_time(otelcol_process_uptime{job="nebari-audit-collector"}[5m])
+                  expr: absent_over_time(otelcol_process_uptime{job=~"(.+/)?nebari-audit-collector"}[5m])
                   instant: true
                   range: false
               - refId: C
