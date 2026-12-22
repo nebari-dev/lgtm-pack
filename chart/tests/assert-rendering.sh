@@ -562,6 +562,188 @@ grep -q 'the audit Loki and the shared Loki would both be named' <<<"$out" \
 helm template audit-loki-x "$CHART" --set nebariapp.enabled=false >/dev/null \
   || fail "that check must not run with audit.enabled=false"
 
+# --- The audit collector (audit.sources) ---
+# An application listed as a source can send events in the format and nothing
+# else, under a name it cannot choose, and gets the audit Loki's own answer back.
+
+# With no source listed there is nothing to receive: the collector refuses a
+# config with no pipeline, so none of it renders.
+[ -z "$(docs_from AUDIT_OUT '^nebari-lgtm-pack/templates/audit/collector')" ] \
+  || fail "audit.enabled=true with no audit.sources must render no audit collector"
+
+SOURCES='[{"namespace":"tapas","app":"tapas","format":"v1","port":4318},{"namespace":"other-ns","app":"other","format":"v1","port":4319}]'
+SRC_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false \
+  --set audit.enabled=true --set-json "audit.sources=${SOURCES}")"
+collector_ds='select(.kind == "DaemonSet" and .metadata.name == "test-audit-collector")'
+[ -n "$(yq -N "$collector_ds | .metadata.name" <<<"$SRC_OUT")" ] \
+  || fail "audit.sources must render the audit collector DaemonSet test-audit-collector"
+collector_pod="$(yq -o json -I0 "$collector_ds | .spec.template" <<<"$SRC_OUT")"
+collector_config="$(yq 'select(.kind == "ConfigMap" and .metadata.name == "test-audit-collector") | .data."config.yaml"' <<<"$SRC_OUT")"
+[ -n "$collector_config" ] || fail "the audit collector must render its config in the ConfigMap test-audit-collector"
+cfg() { yq -o json -I0 "$1" <<<"$collector_config"; }
+
+# Its pods carry exactly the labels the audit Loki's NetworkPolicy admits.
+[ "$(jq -c '.metadata.labels | {"app.kubernetes.io/name", "app.kubernetes.io/instance"}' <<<"$collector_pod")" \
+  = '{"app.kubernetes.io/name":"audit-collector","app.kubernetes.io/instance":"test"}' ] \
+  || fail "the audit collector's pods must be labelled app.kubernetes.io/name=audit-collector and this release's instance"
+admitted="$(yq -o json -I0 'select(.kind == "NetworkPolicy" and .metadata.name == "test-audit-loki") | .spec.ingress[0].from[0].podSelector.matchLabels' <<<"$SRC_OUT")"
+[ "$(jq -n --argjson want "$admitted" --argjson pod "$collector_pod" '$want | to_entries | all(.value == $pod.metadata.labels[.key])')" = "true" ] \
+  || fail "the audit Loki's NetworkPolicy must admit the audit collector's pods"
+[ "$(yq -N "$collector_ds | .spec.template.spec.containers[0].image" <<<"$SRC_OUT")" = "docker.io/otel/opentelemetry-collector-k8s:0.167.0" ] \
+  || fail "the audit collector must run the pinned image otel/opentelemetry-collector-k8s:0.167.0"
+[ -n "$(jq -r '.metadata.annotations."checksum/config" // ""' <<<"$collector_pod")" ] \
+  || fail "the audit collector's pods must roll when its config changes"
+
+# Each source has its own receiver on its own port, and nothing else listens for events.
+[ "$(cfg '.receivers' | jq -cS .)" = '{"otlp/other":{"protocols":{"http":{"endpoint":"0.0.0.0:4319"}}},"otlp/tapas":{"protocols":{"http":{"endpoint":"0.0.0.0:4318"}}}}' ] \
+  || fail "each source must have one OTLP/HTTP receiver on its own port, got $(cfg '.receivers')"
+
+# app is a constant of the port: the receiver's pipeline sets it, after dropping
+# every resource attribute the sender gave.
+v1_rules="audit_version.value id.pattern time.required action.pattern result.value outcome.pattern operation.pattern count.range bytes.range actor.kind.value actor.component.system_only actor.component.pattern actor.subject.pattern via.kind.value via.token_id.pattern object.kind.pattern object.id.pattern object.owner_subject.pattern source_ip.address"
+for app in tapas other; do
+  [ "$(cfg ".service.pipelines.\"logs/${app}\"" | jq -cS .)" = "{\"exporters\":[\"routing/${app}\"],\"processors\":[\"transform/${app}\"],\"receivers\":[\"otlp/${app}\"]}" ] \
+    || fail "source ${app}: its receiver must feed only its own pipeline logs/${app}"
+  [ "$(cfg ".processors.\"transform/${app}\".log_statements[] | select(.context == \"resource\") | .statements")" \
+    = "[\"keep_keys(resource.attributes, [])\",\"set(resource.attributes[\\\"app\\\"], \\\"${app}\\\")\"]" ] \
+    || fail "source ${app}: its pipeline must set app to the constant \"${app}\" and keep no resource attribute of the sender's"
+  # No count a sender chose reaches the store: Loki keeps a non-zero dropped
+  # attribute count of the record or the scope as structured metadata.
+  [ "$(cfg "[.processors.\"transform/${app}\".log_statements[] | select(.context == \"log\") | .statements[] | select(. == \"set(log.dropped_attributes_count, 0)\")] | length")" = "1" ] \
+    || fail "source ${app}: its transform must set log.dropped_attributes_count to 0"
+  [ "$(cfg "[.processors.\"transform/${app}\".log_statements[] | select(.context == \"scope\") | .statements[] | select(. == \"set(scope.dropped_attributes_count, 0)\")] | length")" = "1" ] \
+    || fail "source ${app}: its transform must set scope.dropped_attributes_count to 0"
+  [ "$(cfg ".processors.\"transform/${app}\".error_mode")" = '"propagate"' ] \
+    || fail "source ${app}: its transform must fail the request on an error, not pass the record on"
+  # The rules, in the format's order, each to a reject pipeline named for the
+  # app and the rule; what passes goes to the audit Loki.
+  [ "$(cfg ".connectors.\"routing/${app}\".table | map(.pipelines | join(\",\")) | join(\" \")")" \
+    = "\"$(for r in $v1_rules; do printf 'logs/%s.%s ' "$app" "$r"; done | sed 's/ $//')\"" ] \
+    || fail "source ${app}: its rules must route, in the format's order, to logs/${app}.<rule>"
+  [ "$(cfg ".connectors.\"routing/${app}\" | [.error_mode, (.default_pipelines | join(\",\"))] | join(\" \")")" = "\"propagate logs/${app}.store\"" ] \
+    || fail "source ${app}: what passes every rule must go to logs/${app}.store, and an error must not route a record there"
+  [ "$(cfg ".service.pipelines.\"logs/${app}.store\"" | jq -cS .)" = "{\"exporters\":[\"otlp_http/audit-loki\"],\"processors\":[\"transform/body\"],\"receivers\":[\"routing/${app}\"]}" ] \
+    || fail "source ${app}: logs/${app}.store must write the body and send to the audit Loki"
+  for r in $v1_rules; do
+    [ "$(cfg ".service.pipelines.\"logs/${app}.${r}\"" | jq -cS .)" = "{\"exporters\":[\"debug/${app}.${r}\"],\"receivers\":[\"routing/${app}\"]}" ] \
+      || fail "source ${app}: the rejects of ${r} must go only to debug/${app}.${r}"
+    [ "$(cfg ".exporters.\"debug/${app}.${r}\".verbosity")" = '"basic"' ] \
+      || fail "source ${app}: debug/${app}.${r} must log at basic verbosity, which prints no field value"
+  done
+done
+# The rules are written once: every source's table is the same but for its name.
+[ "$(cfg '.connectors."routing/tapas".table' | sed 's/tapas\./APP./g')" = "$(cfg '.connectors."routing/other".table' | sed 's/other\./APP./g')" ] \
+  || fail "every v1 source must get the same rules"
+[ "$(cfg '[.service.pipelines | keys[] | select(test("^logs/"))] | length')" = "$(( 2 * (2 + $(wc -w <<<"$v1_rules")) ))" ] \
+  || fail "the collector must have only the sources' pipelines"
+
+# The sender's answer is the audit Loki's: no batch, no queue, no retry (F2).
+[ "$(cfg '[.processors | keys[] | select(test("^batch"))] | length')" = "0" ] || fail "the audit collector must not batch"
+[ "$(cfg '[.exporters[] | .sending_queue.enabled] | unique')" = "[false]" ] \
+  || fail "every audit collector exporter must turn its sending queue off"
+[ "$(cfg '.exporters."otlp_http/audit-loki" | [.logs_endpoint, .retry_on_failure.enabled, .sending_queue.enabled]')" \
+  = '["http://test-audit-loki.default.svc.cluster.local:3100/otlp/v1/logs",false,false]' ] \
+  || fail "the audit collector must send to the audit Loki's OTLP path with no queue and no retry"
+
+# A Service port and a policy rule per source, and nothing else open to it.
+[ "$(yq -o json -I0 'select(.kind == "Service" and .metadata.name == "test-audit-collector") | .spec.ports' <<<"$SRC_OUT")" \
+  = '[{"name":"otlp-4318","port":4318,"targetPort":4318,"protocol":"TCP"},{"name":"otlp-4319","port":4319,"targetPort":4319,"protocol":"TCP"}]' ] \
+  || fail "the audit collector's Service must have one port per source"
+collector_np='select(.kind == "NetworkPolicy" and .metadata.name == "test-audit-collector")'
+[ "$(yq -o json -I0 "$collector_np | .spec.podSelector.matchLabels" <<<"$SRC_OUT" | jq -cS .)" \
+  = '{"app.kubernetes.io/instance":"test","app.kubernetes.io/name":"audit-collector"}' ] \
+  || fail "the audit collector's NetworkPolicy must select its pods"
+[ "$(yq -N "$collector_np | .spec.policyTypes | join(\",\")" <<<"$SRC_OUT")" = "Ingress" ] \
+  || fail "the audit collector's NetworkPolicy must restrict ingress"
+[ "$(yq -o json -I0 "$collector_np | .spec.ingress" <<<"$SRC_OUT" | jq -cS .)" \
+  = '[{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"tapas"}}}],"ports":[{"port":4318,"protocol":"TCP"}]},{"from":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"other-ns"}}}],"ports":[{"port":4319,"protocol":"TCP"}]}]' ] \
+  || fail "the audit collector's NetworkPolicy must admit each source's namespace to its port only"
+
+# It reads no pod logs with only v1 sources: no host path, no log mount (F8).
+[ "$(jq -c '[.spec.volumes[] | keys[] | select(. != "name")] | unique' <<<"$collector_pod")" = '["configMap"]' ] \
+  || fail "with only v1 sources the audit collector must mount only its config, got $(jq -c '.spec.volumes' <<<"$collector_pod")"
+jq -e '[.spec.containers[], .spec.initContainers[]] | .[].volumeMounts[]? | select(.mountPath | test("^/var/log"))' <<<"$collector_pod" >/dev/null \
+  && fail "with only v1 sources the audit collector must not mount pod logs"
+
+# It waits before it listens, so its NetworkPolicy applies first (Q78).
+first_init="$(jq -r '.spec.initContainers[0] | .name + " " + (.command | join(" "))' <<<"$collector_pod")"
+grep -q '^wait-for-network-policy sleep [0-9][0-9]*$' <<<"$first_init" \
+  || fail "the audit collector must wait in an init container before it listens, got [${first_init}]"
+
+# Non-root, with a read-only root, in every container.
+[ "$(jq '.spec.securityContext.runAsNonRoot' <<<"$collector_pod")" = "true" ] \
+  || fail "the audit collector's pod must run as non-root"
+weak="$(jq -r '[.spec.containers[], .spec.initContainers[]] | .[] | select(.securityContext.readOnlyRootFilesystem != true or .securityContext.allowPrivilegeEscalation != false or (.securityContext.capabilities.drop | index("ALL")) == null) | .name' <<<"$collector_pod")"
+[ -z "$weak" ] || fail "every audit collector container must have a read-only root, no privilege escalation and no capabilities, not: ${weak//$'\n'/, }"
+
+# It needs nothing from the Kubernetes API: no role, and no token in its pods.
+collector_sa="$(jq -r '.spec.serviceAccountName // ""' <<<"$collector_pod")"
+[ "$collector_sa" = "test-audit-collector" ] || fail "the audit collector must run as its own ServiceAccount, got [${collector_sa}]"
+[ "$(jq '.spec.automountServiceAccountToken' <<<"$collector_pod")" = "false" ] \
+  || fail "the audit collector's pods must not mount a ServiceAccount token"
+bound="$(yq -N 'select(.kind == "ClusterRoleBinding" or .kind == "RoleBinding") | select(.subjects[]?.name == "test-audit-collector") | .metadata.name' <<<"$SRC_OUT")"
+[ -z "$bound" ] || fail "the audit collector must have no role, got: ${bound//$'\n'/, }"
+readers="$(secret_readers SRC_OUT)$(indirect_readers SRC_OUT)"
+[ -z "$readers" ] || fail "SRC_OUT: no role may grant access to Secrets or a way around its permissions, got: ${readers//$'\n'/, }"
+
+# With sources, the rest of the render is still byte for byte what it is with audit off.
+SRC_SAME_ON="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set grafana.adminPassword=fixed-for-diff \
+  --set audit.enabled=true --set-json "audit.sources=${SOURCES}")"
+diff <(docs_except SRC_SAME_ON "$AUDIT_SOURCES") <(docs_except SAME_OFF '^$') >/dev/null \
+  || fail "audit.sources must leave every object outside the audit ones byte for byte the same"
+dupes="$(yq -N '.kind + "/" + (.metadata.namespace // "") + "/" + .metadata.name' <<<"$SRC_OUT" | sort | uniq -d)"
+[ -z "$dupes" ] || fail "with audit.sources no two objects may share kind, namespace and name: ${dupes//$'\n'/, }"
+
+# What audit.sources refuses (F5).
+src() { printf '{"namespace":"%s","app":"%s","format":"%s","port":%s}' "$@"; }
+assert_render_fails "two sources on one port must be refused" \
+  'audit.sources: port 4318 is used by both "tapas" and "other"' \
+  --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas v1 4318),$(src other-ns other v1 4318)]"
+assert_render_fails "a repeated app must be refused" \
+  'audit.sources: app "tapas" is listed twice' \
+  --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas v1 4318),$(src other-ns tapas v1 4319)]"
+for bad in Tapas a_b -tapas tapas- '' "$(printf 'a%.0s' {1..64})"; do
+  assert_render_fails "app \"${bad}\" must be refused" \
+    'audit.sources: app .* is not a DNS label' \
+    --set audit.enabled=true --set-json "audit.sources=[$(src tapas "$bad" v1 4318)]"
+  assert_render_fails "namespace \"${bad}\" must be refused" \
+    'audit.sources: namespace .* of app "tapas" is not a DNS label' \
+    --set audit.enabled=true --set-json "audit.sources=[$(src "$bad" tapas v1 4318)]"
+done
+for format in keycloak v2 ''; do
+  assert_render_fails "format \"${format}\" must be refused in this version" \
+    "audit.sources: format \"${format}\" of app \"tapas\" is not supported yet" \
+    --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas "$format" 4318)]"
+done
+# Values reused from a release without audit.collector would give it no image and
+# no wait before it listens: refused, and told what to do.
+NO_COLLECTOR_CHART="$(mktemp -d)"
+cp -r "$CHART" "$NO_COLLECTOR_CHART/chart"
+yq -i 'del(.audit.collector)' "$NO_COLLECTOR_CHART/chart/values.yaml"
+if out="$(helm template test "$NO_COLLECTOR_CHART/chart" --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json "audit.sources=[$(src tapas tapas v1 4318)]" 2>&1)"; then
+  rm -rf "$NO_COLLECTOR_CHART"; fail "audit.sources without audit.collector's values must be refused"
+fi
+rm -rf "$NO_COLLECTOR_CHART"
+grep -q 'audit.collector has no values.*reset-then-reuse-values' <<<"$out" \
+  || fail "the refusal without audit.collector must say what to do (failed for another reason: ${out})"
+# audit.sources must be a list: a map would also range.
+assert_render_fails "audit.sources as a map must be refused" \
+  'audit.sources must be a list' \
+  --set audit.enabled=true --set-json "audit.sources={\"a\":$(src tapas tapas v1 4318)}"
+# Both waits are required (Q78): an empty list would let a pod listen before its policy applies.
+assert_render_fails "an empty audit.collector.initContainers must be refused" \
+  'audit.collector.initContainers must not be empty' \
+  --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas v1 4318)]" --set-json 'audit.collector.initContainers=[]'
+assert_render_fails "an empty lokiAudit.singleBinary.initContainers must be refused" \
+  'lokiAudit.singleBinary.initContainers must not be empty' \
+  --set audit.enabled=true --set-json 'lokiAudit.singleBinary.initContainers=[]'
+for port in 0 80 1023 65536 8888 13133 4318.5 '"4318"' null; do
+  assert_render_fails "port ${port} must be refused" \
+    'audit.sources: port .* of app "tapas" must be' \
+    --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas v1 "$port")]"
+done
+
 # `helm upgrade --reuse-values` from 0.3.2 replaces this chart's defaults with
 # the old release's, which have no audit or lokiAudit key. That must render
 # nothing new and not fail (Helm leaves a dependency on when its condition key

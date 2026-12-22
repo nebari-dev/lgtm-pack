@@ -31,19 +31,61 @@ settings are under `lokiAudit.*`; Grafana gets no data source for it.
 
 | Value | Default | Purpose |
 |---|---|---|
-| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy. |
+| `audit.enabled` | `false` | Render the audit Loki and its NetworkPolicy, and with `audit.sources` the audit collector. |
 | `audit.lokiAccess.collector` | pods `app.kubernetes.io/name: audit-collector` of this release | NetworkPolicy peer that may write (port 3100). |
 | `audit.lokiAccess.gateway` | Envoy Gateway's proxies in `envoy-gateway-system` | NetworkPolicy peer that may read (port 3100). |
+| `audit.sources` | `[]` | The applications that may send audit events: `{namespace, app, format, port}` each. With none, the audit collector is not rendered. |
+| `audit.collector.image` | `docker.io/otel/opentelemetry-collector-k8s:0.167.0` | The audit collector's image (`repository`, `tag`). |
+| `audit.collector.resources` | requests 50m CPU and 64Mi, limit 256Mi | The audit collector's container resources. |
+| `audit.collector.initContainers` | `wait-for-network-policy`, busybox `sleep 10` | Run before the collector listens, so its NetworkPolicy applies first. |
 
 The audit Loki's pod first waits in the init container `wait-for-network-policy`, so its
 NetworkPolicy applies before Loki listens. Its image is `docker.io/library/busybox:1.37.0`,
 pulled by tag from Docker Hub; for a mirrored or air-gapped install, override
-`lokiAudit.singleBinary.initContainers` (the whole list, with the `image` of that entry
-pointing at your registry).
+`lokiAudit.singleBinary.initContainers` and `audit.collector.initContainers` (each the whole
+list, with the `image` of that entry pointing at your registry).
 
 To turn it on during an upgrade, use `helm upgrade --reset-then-reuse-values` (or pass
 your values file): with `--reuse-values` the release's old values have none of
 `lokiAudit`'s defaults, and the render fails.
+
+### `audit.sources`: who may send audit events
+
+Each entry gives one application its own port on the audit collector, a DaemonSet with the
+Service `<release>-audit-collector`. Only pods in the entry's namespace may reach that port,
+and every event that arrives there gets the entry's `app` as its name, whatever the sender
+says. The application sends events in the
+audit event format (version 1, defined by [Tapas](https://github.com/nebari-dev/tapas)) over OTLP/HTTP to
+`http://<release>-audit-collector.<release namespace>:<port>/v1/logs`.
+
+```yaml
+audit:
+  enabled: true
+  sources:
+    - namespace: tapas   # where the application's pods run
+      app: tapas         # its name in the audit log
+      format: v1         # the audit event format, over OTLP
+      port: 4318         # its own port; the application's export URL names the same one
+```
+
+The render fails when an `app` or `namespace` is not a DNS label, an `app` is listed twice, two
+entries share a port, a port is not from 1024 to 65535 or is the collector's own 8888 or
+13133, or a `format` is not `v1` (Keycloak's events come in a later version).
+
+The collector drops an event that breaks one of the format's rules and still answers with
+success. It logs one line per drop naming `debug/<app>.<rule>`, with no field value, and
+counts it as `otelcol_exporter_sent_log_records{exporter="debug/<app>.<rule>"}` on port 8888
+of its pod. An attribute given twice breaks its field's rule, as a list does, and an empty
+optional text field counts as absent. It does not batch or queue, so a sender gets the audit
+Loki's own answer.
+
+No event field value appears in the collector's log, with one exception: when the audit Loki
+refuses an event (HTTP 400), the collector logs the refusal as Loki words it, which can name
+the refused event's time and its `app`. Its log is not sampled, so every drop has its line.
+
+`chart/tests/audit-collector.sh` runs the rendered config in the collector's image, in Docker,
+against the format's test events, a stand-in for the audit Loki and the audit Loki's own image
+and config.
 
 ## `mimir` — monolithic Mimir
 

@@ -453,6 +453,52 @@ audit:
         matchLabels:
           app.kubernetes.io/managed-by: envoy-gateway
           app.kubernetes.io/component: proxy
+  # The applications that may send audit events, one entry each:
+  #   - namespace: the namespace its pods run in (a DNS label)
+  #     app: its name in the audit log (a DNS label, unique in this list)
+  #     format: v1 (the audit event format, over OTLP/HTTP)
+  #     port: the collector port it sends to (1024 to 65535, unique in this list)
+  # Each entry gets its own receiver on its own port, and only its namespace may
+  # reach that port. Every event that arrives there gets app as its name,
+  # whatever the sender says. The application sends to
+  # http://<release>-audit-collector.<release namespace>:<port>/v1/logs.
+  # With no entry, the audit collector is not rendered.
+  sources: []
+  # The audit collector (templates/audit/collector.yaml), a DaemonSet that
+  # takes events from the sources, drops what breaks the format's rules, and
+  # writes the rest to the audit Loki.
+  collector:
+    image:
+      repository: docker.io/otel/opentelemetry-collector-k8s
+      tag: "0.167.0"
+    resources:
+      requests:
+        cpu: 50m
+        memory: 64Mi
+      limits:
+        memory: 256Mi
+    # Wait before the collector listens, so that its NetworkPolicy applies
+    # first, as the audit Loki does (lokiAudit.singleBinary.initContainers).
+    initContainers:
+      - name: wait-for-network-policy
+        image: docker.io/library/busybox:1.37.0
+        command: ["sleep", "10"]
+        securityContext:
+          runAsNonRoot: true
+          runAsUser: 10001
+          allowPrivilegeEscalation: false
+          readOnlyRootFilesystem: true
+          capabilities:
+            drop:
+              - ALL
+          seccompProfile:
+            type: RuntimeDefault
+        resources:
+          requests:
+            cpu: 10m
+            memory: 8Mi
+          limits:
+            memory: 16Mi
 
 # All values under this key are passed to the audit Loki, the same loki
 # subchart as above under another name. Rendered only with audit.enabled.
