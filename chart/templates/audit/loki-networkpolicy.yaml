@@ -26,6 +26,14 @@ spec:
       ports:
         - port: {{ $loki.Values.loki.server.http_listen_port }}
           protocol: TCP
+    {{- if include "nebari-lgtm-pack.audit.keycloakReader.enabled" . }}
+    # The Keycloak reader (writes), only with a format keycloak source.
+    - from:
+        - {{- tpl (toYaml $access.keycloakReader) . | nindent 10 }}
+      ports:
+        - port: {{ $loki.Values.loki.server.http_listen_port }}
+          protocol: TCP
+    {{- end }}
     - from:
         - {{- tpl (toYaml $access.gateway) . | nindent 10 }}
       ports:

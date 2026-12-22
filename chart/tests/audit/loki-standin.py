@@ -1,7 +1,10 @@
-"""A stand-in for the audit Loki's OTLP endpoint, for chart/tests/audit-collector.sh.
+"""A stand-in for the audit Loki's OTLP endpoint, for chart/tests/audit-collector.sh
+and chart/tests/audit-keycloak.sh.
 
 POST /otlp/v1/logs answers the status last set with GET /control/<status>
-(200 at start) and counts the requests. GET /control/count gives that count.
+(at start 200, or the environment variable STANDIN_STATUS) and counts the
+requests. GET /control/once/<status> makes the next request alone get that
+status. GET /control/count gives the count.
 GET /control/records gives, for the last request, one entry per log record:
 the keys of its attributes, and those whose value is empty (no type). It
 keeps no value and logs nothing.
@@ -9,8 +12,9 @@ keeps no value and logs nothing.
 
 import http.server
 import json
+import os
 
-state = {"status": 200, "count": 0, "records": []}
+state = {"status": int(os.environ.get("STANDIN_STATUS", "200")), "once": None, "count": 0, "records": []}
 
 
 def fields(buf):
@@ -100,6 +104,10 @@ class Handler(http.server.BaseHTTPRequestHandler):
                 state["status"] = int(parts[1])
                 self.answer(200, "ok")
                 return
+        if len(parts) == 3 and parts[0] == "control" and parts[1] == "once" and parts[2].isdigit():
+            state["once"] = int(parts[2])
+            self.answer(200, "ok")
+            return
         self.answer(404, "not found")
 
     def do_POST(self):
@@ -111,6 +119,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
         state["count"] += 1
         state["records"] = records(body)
         status = state["status"]
+        if state["once"] is not None:
+            status, state["once"] = state["once"], None
         if status == 200:
             # An empty ExportLogsServiceResponse: full success.
             self.answer(200, "", "application/x-protobuf")

@@ -737,7 +737,7 @@ for bad in Tapas a_b -tapas tapas- '' "$(printf 'a%.0s' {1..64})"; do
     'audit.sources: namespace .* of app "tapas" is not a DNS label' \
     --set audit.enabled=true --set-json "audit.sources=[$(src "$bad" tapas v1 4318)]"
 done
-for format in keycloak v2 ''; do
+for format in v2 ''; do
   assert_render_fails "format \"${format}\" must be refused in this version" \
     "audit.sources: format \"${format}\" of app \"tapas\" is not supported yet" \
     --set audit.enabled=true --set-json "audit.sources=[$(src tapas tapas "$format" 4318)]"
@@ -906,6 +906,243 @@ diff <(docs_except ROUTE_SAME_ON "$AUDIT_SOURCES") <(docs_except SAME_OFF '^$') 
 dupes="$(yq -N '.kind + "/" + (.metadata.namespace // "") + "/" + .metadata.name' <<<"$ROUTE_SAME_ON" | sort | uniq -d)"
 [ -z "$dupes" ] || fail "with audit.route no two objects may share kind, namespace and name: ${dupes//$'\n'/, }"
 
+# --- Keycloak as a source (format: keycloak; F8, 2F3, Q69) ---
+# Listing a source with format keycloak, and nothing else, turns it on: the
+# Keycloak reader, a DaemonSet of its own apart from the audit collector,
+# reads on its node the logs of Keycloak's own container in that namespace
+# and of nothing else, keeps its place on the node, applies the same rules,
+# retries the audit Loki without a time limit on no answer, 429, 502, 503 and
+# 504, and drops and counts any other. The audit collector stays as it is
+# without it. chart/tests/audit-keycloak.sh runs what this renders.
+KC_SOURCES='[{"namespace":"tapas","app":"tapas","format":"v1","port":4318},{"namespace":"keycloak","app":"keycloak","format":"keycloak"}]'
+KC_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false \
+  --set audit.enabled=true --set-json "audit.sources=${KC_SOURCES}")"
+KC_V1_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false \
+  --set audit.enabled=true --set-json 'audit.sources=[{"namespace":"tapas","app":"tapas","format":"v1","port":4318}]')"
+reader_ds='select(.kind == "DaemonSet" and .metadata.name == "test-audit-keycloak-reader")'
+reader_np='select(.kind == "NetworkPolicy" and .metadata.name == "test-audit-keycloak-reader")'
+kc_pod="$(yq -o json -I0 "$reader_ds | .spec.template" <<<"$KC_OUT")"
+kc_config="$(yq 'select(.kind == "ConfigMap" and .metadata.name == "test-audit-keycloak-reader") | .data."config.yaml"' <<<"$KC_OUT")"
+[ -n "$kc_config" ] && [ "$kc_pod" != null ] && [ -n "$kc_pod" ] || fail "a keycloak source must render the Keycloak reader's DaemonSet and config"
+kcfg() { yq -o json -I0 "$1" <<<"$kc_config"; }
+kc_v1_config="$(yq 'select(.kind == "ConfigMap" and .metadata.name == "test-audit-collector") | .data."config.yaml"' <<<"$KC_V1_OUT")"
+
+# The audit collector is the same, byte for byte, with or without a keycloak
+# source: its ServiceAccount, config, Service, DaemonSet (non-root, no host
+# path, no feature gate) and NetworkPolicy.
+collector_docs() { yq 'select(.metadata.name == "test-audit-collector")' <<<"${!1}"; }
+[ -n "$(collector_docs KC_V1_OUT)" ] && [ "$(collector_docs KC_OUT)" = "$(collector_docs KC_V1_OUT)" ] \
+  || fail "a keycloak source must leave every object of the audit collector byte for byte the same"
+[ "$(yq -N "$collector_ds | .spec.template.spec | [.securityContext.runAsUser, (.volumes | length), .containers[0].args[]] | join(\" \")" <<<"$KC_OUT" | sed '/^$/d')" \
+  = "10001 1 --config=/conf/config.yaml" ] \
+  || fail "with a keycloak source the audit collector must stay non-root, with no host path and no feature gate"
+# A keycloak source alone: no audit collector at all (it would have no
+# pipeline), and the reader.
+KC_ONLY_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json 'audit.sources=[{"namespace":"keycloak","app":"keycloak","format":"keycloak"}]')"
+[ -z "$(collector_docs KC_ONLY_OUT)" ] \
+  || fail "with only a keycloak source the audit collector must not render"
+[ -n "$(yq -N "$reader_ds | .metadata.name" <<<"$KC_ONLY_OUT")" ] \
+  || fail "with only a keycloak source the Keycloak reader must render"
+
+# The reader's config: only the keycloak sources, its own service.name.
+[ "$(kcfg '.receivers | keys')" = '["file_log/keycloak"]' ] \
+  || fail "the Keycloak reader must have one log reader per keycloak source and no OTLP receiver, got $(kcfg '.receivers | keys')"
+[ "$(kcfg '.service.telemetry.resource."service.name"')" = '"nebari-audit-keycloak-reader"' ] \
+  || fail "the Keycloak reader's metrics must carry service.name nebari-audit-keycloak-reader, which its alerts read"
+[ "$(kcfg '[.service.pipelines | keys[] | select(test("tapas"))] | length')" = 0 ] && [ "$(kcfg '.exporters."otlp_http/audit-loki"')" = null ] \
+  || fail "the Keycloak reader must have no pipeline or exporter of a v1 source"
+
+# The log reader: the log files of Keycloak's own container in that
+# namespace's Keycloak pods only, on this node (by default NIC's Keycloak:
+# pods keycloak-keycloakx-<n>, container keycloak), rotated files included
+# and compressed ones (and the kubelet's .tmp file while it compresses one)
+# not; its place in the store.
+[ "$(kcfg '.receivers."file_log/keycloak" | [.include, .exclude, .start_at, .storage]')" \
+  = '[["/var/log/pods/keycloak_keycloak-keycloakx-*_*/keycloak/*.log*"],["/var/log/pods/keycloak_keycloak-keycloakx-*_*/keycloak/*.gz","/var/log/pods/keycloak_keycloak-keycloakx-*_*/keycloak/*.tmp"],"beginning","file_storage/keycloak"]' ] \
+  || fail "the log reader must read only Keycloak's container in pods keycloak-keycloakx-* of namespace keycloak (not .gz or .tmp), from the beginning, with its place in file_storage/keycloak, got $(kcfg '.receivers."file_log/keycloak"')"
+POD_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json 'audit.sources=[{"namespace":"iam","app":"keycloak","format":"keycloak","pod":"kc-","container":"server"}]')"
+[ "$(yq 'select(.kind == "ConfigMap" and .metadata.name == "test-audit-keycloak-reader") | .data."config.yaml"' <<<"$POD_OUT" | yq -o json -I0 '.receivers."file_log/keycloak".include')" \
+  = '["/var/log/pods/iam_kc-*_*/server/*.log*"]' ] \
+  || fail "the log reader must follow the source's pod and container"
+# Each file's partial lines are joined only with that file's: the container
+# parser joins them by the attribute log.file.path, which only
+# include_file_path sets.
+[ "$(kcfg '.receivers."file_log/keycloak".include_file_path')" = true ] \
+  || fail "the log reader must set include_file_path, or partial lines of different files are joined"
+[ "$(kcfg '.receivers."file_log/keycloak".operators | map(.type)')" = '["container","filter"]' ] \
+  || fail "the log reader must parse the container log format and drop every line that is not a Keycloak event"
+[ "$(kcfg '.extensions."file_storage/keycloak" | [.directory, .fsync, (.create_directory // false)]')" = '["/var/lib/keycloak-reader",true,false]' ] \
+  || fail "the log reader's place must be kept in /var/lib/keycloak-reader, synced to disk, got $(kcfg '.extensions."file_storage/keycloak"')"
+[ "$(kcfg '.service.extensions')" = '["health_check","file_storage/keycloak"]' ] \
+  || fail "the reader must start the position store, got $(kcfg '.service.extensions')"
+
+# Its pipeline: translate, the keycloak.unparsed rule, then the same 19 rules
+# as every v1 source, the body, and its own exporter.
+[ "$(kcfg '.service.pipelines."logs/keycloak"' | jq -cS .)" = '{"exporters":["routing/keycloak"],"processors":["transform/keycloak"],"receivers":["file_log/keycloak"]}' ] \
+  || fail "the log reader must feed only logs/keycloak"
+[ "$(kcfg '.service.pipelines."logs/keycloak.store"' | jq -cS .)" = '{"exporters":["otlp_http/audit-loki.keycloak"],"processors":["transform/body"],"receivers":["routing/keycloak"]}' ] \
+  || fail "logs/keycloak.store must write the body and send through otlp_http/audit-loki.keycloak"
+[ "$(kcfg '.processors."transform/body"')" = "$(yq -o json -I0 '.processors."transform/body"' <<<"$kc_v1_config")" ] \
+  || fail "the reader must write the body as the audit collector does"
+[ "$(kcfg '.connectors."routing/keycloak".table | map(.pipelines | join(",")) | join(" ")')" \
+  = "\"logs/keycloak.keycloak.unparsed $(for r in $v1_rules; do printf 'logs/keycloak.%s ' "$r"; done | sed 's/ $//')\"" ] \
+  || fail "the keycloak source's rules must be keycloak.unparsed, then the format's rules in their order"
+[ "$(kcfg '.connectors."routing/keycloak".table[1:]' | sed 's/keycloak\./APP./g')" = "$(yq -o json -I0 '.connectors."routing/tapas".table' <<<"$kc_v1_config" | sed 's/tapas\./APP./g')" ] \
+  || fail "a keycloak source must get the same 19 rules as a v1 source"
+[ "$(kcfg '.connectors."routing/keycloak".table[0].condition')" = '"log.attributes[\"audit.audit_version\"] == nil"' ] \
+  || fail "keycloak.unparsed must catch an event line the translation could not read"
+[ "$(kcfg '.exporters."debug/keycloak.keycloak.unparsed".verbosity')" = '"basic"' ] \
+  || fail "debug/keycloak.keycloak.unparsed must log at basic verbosity, which prints no field value"
+[ "$(kcfg ".processors.\"transform/keycloak\".log_statements[] | select(.context == \"resource\") | .statements")" \
+  = '["keep_keys(resource.attributes, [])","set(resource.attributes[\"app\"], \"keycloak\")"]' ] \
+  || fail "the keycloak pipeline must set app to the constant \"keycloak\" and keep no other resource attribute"
+[ "$(kcfg '.processors."transform/keycloak".error_mode')" = '"propagate"' ] \
+  || fail "the keycloak transform must not pass a record on after an error"
+# The translation keeps no username, email, session, token or representation:
+# it reads only these named parts of a line.
+groups="$(kcfg '[.processors."transform/keycloak".log_statements[] | select(.context == "log") | .statements[] | select(test("ExtractPatterns"))] | join("\n")' \
+  | jq -r . | grep -oE '\?P<[a-z]+>' | sort -u | xargs)"
+[ "$groups" = "?P<client> ?P<error> ?P<ip> ?P<operation> ?P<path> ?P<resource> ?P<type> ?P<user>" ] \
+  || fail "the keycloak translation must read only type, operation, user, client, ip, error, resource and path, got [${groups}]"
+
+# Retried with no time limit while the reader waits (wait_for_result, no batch
+# of events: one event per request, so a refusal drops that event only).
+[ "$(kcfg '.exporters."otlp_http/audit-loki.keycloak" | [.logs_endpoint, .retry_on_failure.enabled, .retry_on_failure.max_elapsed_time]')" \
+  = '["http://test-audit-loki.default.svc.cluster.local:3100/otlp/v1/logs",true,0]' ] \
+  || fail "the keycloak exporter must send to the audit Loki and retry with no time limit, got $(kcfg '.exporters."otlp_http/audit-loki.keycloak"')"
+[ "$(kcfg '.exporters."otlp_http/audit-loki.keycloak".sending_queue | [.enabled, .wait_for_result, .block_on_overflow, .num_consumers, .batch.sizer, .batch.min_size, .batch.max_size]')" \
+  = '[true,true,true,1,"items",1,1]' ] \
+  || fail "the keycloak exporter must make the reader wait for each event's answer and send one event per request, got $(kcfg '.exporters."otlp_http/audit-loki.keycloak".sending_queue')"
+
+# The reader's pod: the node's pod log folder read-only, the position store
+# on a host path of this release, the reader waits for each emit (the feature
+# gate), root with no capability, no token, metrics scraped as the
+# collector's are, and no port but metrics and health.
+[ "$(jq -c '.metadata.labels | {"app.kubernetes.io/name", "app.kubernetes.io/instance"}' <<<"$kc_pod")" \
+  = '{"app.kubernetes.io/name":"audit-keycloak-reader","app.kubernetes.io/instance":"test"}' ] \
+  || fail "the Keycloak reader's pods must carry the labels the audit Loki's NetworkPolicy admits"
+[ "$(jq -c '.metadata.annotations | {"prometheus.io/scrape", "prometheus.io/port"}' <<<"$kc_pod")" = '{"prometheus.io/scrape":"true","prometheus.io/port":"8888"}' ] \
+  || fail "the Keycloak reader's pods must be annotated for NIC's collector to scrape port 8888"
+kc_volumes="$(jq -c '[.spec.volumes[] | select(.hostPath)] | map({name, path: .hostPath.path, type: .hostPath.type})' <<<"$kc_pod")"
+[ "$kc_volumes" = '[{"name":"pod-logs","path":"/var/log/pods","type":"Directory"},{"name":"positions","path":"/var/lib/nebari-audit-keycloak-reader/default/test","type":"DirectoryOrCreate"}]' ] \
+  || fail "the Keycloak reader must mount the pod log folder and this release's position folder from the node, got ${kc_volumes}"
+kc_mounts="$(jq -c '.spec.containers[0].volumeMounts | map({name, mountPath, readOnly})' <<<"$kc_pod")"
+[ "$kc_mounts" = '[{"name":"config","mountPath":"/conf","readOnly":true},{"name":"pod-logs","mountPath":"/var/log/pods","readOnly":true},{"name":"positions","mountPath":"/var/lib/keycloak-reader","readOnly":null}]' ] \
+  || fail "the reader must mount the pod logs read-only and the position folder at /var/lib/keycloak-reader, got ${kc_mounts}"
+[ "$(jq -c '.spec.containers[0].args' <<<"$kc_pod")" = '["--config=/conf/config.yaml","--feature-gates=stanza.synchronousLogEmitter"]' ] \
+  || fail "the Keycloak reader must turn on stanza.synchronousLogEmitter, so it waits for each line's answer"
+[ "$(jq -c '.spec.containers[0].image' <<<"$kc_pod")" = "$(yq -o json -I0 "$collector_ds | .spec.template.spec.containers[0].image" <<<"$KC_OUT")" ] \
+  || fail "the Keycloak reader must run the audit collector's image"
+POSITION_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json "audit.sources=${KC_SOURCES}" --set audit.keycloakReader.positionHostPath=/data/audit)"
+[ "$(yq -N "$reader_ds | .spec.template.spec.volumes[] | select(.name == \"positions\") | .hostPath.path" <<<"$POSITION_OUT")" = "/data/audit/default/test" ] \
+  || fail "the position folder must follow audit.keycloakReader.positionHostPath"
+[ "$(jq -c '[.spec.securityContext.runAsUser, .spec.securityContext.runAsGroup, .spec.securityContext.runAsNonRoot] + (.spec.containers[0].securityContext | [.allowPrivilegeEscalation, .readOnlyRootFilesystem, .capabilities.drop])' <<<"$kc_pod")" \
+  = '[0,0,false,false,true,["ALL"]]' ] \
+  || fail "the Keycloak reader must run as root with no capability, a read-only root and no privilege escalation, got $(jq -c '[.spec.securityContext, .spec.containers[0].securityContext]' <<<"$kc_pod")"
+[ "$(jq -c '[(.spec.containers | length), (.spec.initContainers // [] | length)]' <<<"$kc_pod")" = '[1,0]' ] \
+  || fail "the Keycloak reader must run one container"
+# Where it is scheduled: nowhere special by default (no tolerations,
+# nodeSelector or affinity), and as set in audit.keycloakReader, so that it
+# can run on every node Keycloak can run on.
+[ "$(jq -c '.spec | [.tolerations, .nodeSelector, .affinity]' <<<"$kc_pod")" = '[null,null,null]' ] \
+  || fail "by default the Keycloak reader must have no tolerations, nodeSelector or affinity"
+SCHED_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json "audit.sources=${KC_SOURCES}" \
+  --set-json 'audit.keycloakReader.tolerations=[{"key":"dedicated","operator":"Equal","value":"keycloak","effect":"NoSchedule"}]' \
+  --set-json 'audit.keycloakReader.nodeSelector={"pool":"identity"}' \
+  --set-json 'audit.keycloakReader.affinity={"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"pool","operator":"In","values":["identity","general"]}]}]}}}')"
+[ "$(yq -o json -I0 "$reader_ds" <<<"$SCHED_OUT" | jq -cS '.spec.template.spec | [.tolerations, .nodeSelector, .affinity]')" \
+  = "$(jq -cS . <<<'[[{"key":"dedicated","operator":"Equal","value":"keycloak","effect":"NoSchedule"}],{"pool":"identity"},{"nodeAffinity":{"requiredDuringSchedulingIgnoredDuringExecution":{"nodeSelectorTerms":[{"matchExpressions":[{"key":"pool","operator":"In","values":["identity","general"]}]}]}}}]')" ] \
+  || fail "the Keycloak reader must take audit.keycloakReader.tolerations, nodeSelector and affinity"
+[ "$(collector_docs SCHED_OUT)" = "$(collector_docs KC_V1_OUT)" ] \
+  || fail "the Keycloak reader's scheduling values must not change the audit collector"
+[ "$(jq '.spec.automountServiceAccountToken' <<<"$kc_pod")" = "false" ] \
+  && [ "$(yq -N 'select(.kind == "ServiceAccount" and .metadata.name == "test-audit-keycloak-reader") | .automountServiceAccountToken' <<<"$KC_OUT" | sed '/^$/d')" = "false" ] \
+  && [ "$(jq -r '.spec.serviceAccountName' <<<"$kc_pod")" = test-audit-keycloak-reader ] \
+  || fail "the Keycloak reader must have its own ServiceAccount and mount no token"
+readers="$(secret_readers KC_OUT)$(indirect_readers KC_OUT)"
+[ -z "$readers" ] || fail "KC_OUT: no role may grant access to Secrets or a way around its permissions, got: ${readers//$'\n'/, }"
+[ -z "$(yq -N 'select(.kind == "ClusterRoleBinding" or .kind == "RoleBinding") | select(.subjects[]?.name == "test-audit-keycloak-reader") | .metadata.name' <<<"$KC_OUT")" ] \
+  || fail "the Keycloak reader must have no role"
+[ "$(jq -c '[.spec.containers[0].ports[].containerPort]' <<<"$kc_pod")" = '[8888,13133]' ] \
+  || fail "the Keycloak reader must listen on its metrics and health ports only"
+[ -z "$(yq -N 'select(.kind == "Service" and .metadata.name == "test-audit-keycloak-reader") | .metadata.name' <<<"$KC_OUT")" ] \
+  || fail "the Keycloak reader must have no Service"
+
+# Its NetworkPolicy: in, only the metrics scraper to 8888; out, only the
+# audit Loki's HTTP port and DNS. The audit Loki admits it, and only with a
+# keycloak source.
+reader_np_json="$(yq -o json -I0 "$reader_np" <<<"$KC_OUT")"
+loki_np='select(.kind == "NetworkPolicy" and .metadata.name == "test-audit-loki")'
+kc_loki_np="$(yq -o json -I0 "$loki_np" <<<"$KC_OUT")"
+v1_loki_np="$(yq -o json -I0 "$loki_np" <<<"$KC_V1_OUT")"
+[ "$(jq -cS '.spec | [.podSelector.matchLabels, .policyTypes]' <<<"$reader_np_json")" \
+  = '[{"app.kubernetes.io/instance":"test","app.kubernetes.io/name":"audit-keycloak-reader"},["Ingress","Egress"]]' ] \
+  || fail "the Keycloak reader's NetworkPolicy must select its pods and limit both ways"
+[ "$(jq -c '.spec.ingress' <<<"$reader_np_json")" = "$(yq -o json -I0 "$collector_np" <<<"$KC_OUT" | jq -c '.spec.ingress[-1:]')" ] \
+  || fail "the Keycloak reader may be reached only by the metrics scraper, on 8888"
+[ "$(jq -cS '.spec.egress' <<<"$reader_np_json")" \
+  = '[{"ports":[{"port":3100,"protocol":"TCP"}],"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"default"}},"podSelector":{"matchLabels":{"app.kubernetes.io/component":"single-binary","app.kubernetes.io/instance":"test","app.kubernetes.io/name":"audit-loki"}}}]},{"ports":[{"port":53,"protocol":"UDP"},{"port":53,"protocol":"TCP"}],"to":[{"namespaceSelector":{"matchLabels":{"kubernetes.io/metadata.name":"kube-system"}},"podSelector":{"matchLabels":{"k8s-app":"kube-dns"}}}]}]' ] \
+  || fail "the Keycloak reader may reach only the audit Loki's HTTP port and DNS, got $(jq -c '.spec.egress' <<<"$reader_np_json")"
+[ "$(jq -cS '.spec.ingress[1]' <<<"$kc_loki_np")" \
+  = '{"from":[{"podSelector":{"matchLabels":{"app.kubernetes.io/instance":"test","app.kubernetes.io/name":"audit-keycloak-reader"}}}],"ports":[{"port":3100,"protocol":"TCP"}]}' ] \
+  || fail "with a keycloak source the audit Loki must admit the Keycloak reader to its HTTP port"
+[ "$(jq -c '.spec.ingress | length' <<<"$v1_loki_np")" = "$(( $(jq -c '.spec.ingress | length' <<<"$kc_loki_np") - 1 ))" ] \
+  && [ "$(jq -c 'del(.spec.ingress[1])' <<<"$kc_loki_np")" = "$(jq -c . <<<"$v1_loki_np")" ] \
+  || fail "the audit Loki's NetworkPolicy must change only by the Keycloak reader's rule"
+
+dupes="$(yq -N '.kind + "/" + (.metadata.namespace // "") + "/" + .metadata.name' <<<"$KC_OUT" | sort | uniq -d)"
+[ -z "$dupes" ] || fail "with a keycloak source no two objects may share kind, namespace and name: ${dupes//$'\n'/, }"
+KC_SAME_ON="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set grafana.adminPassword=fixed-for-diff \
+  --set audit.enabled=true --set-json "audit.sources=${KC_SOURCES}")"
+diff <(docs_except KC_SAME_ON "$AUDIT_SOURCES") <(docs_except SAME_OFF '^$') >/dev/null \
+  || fail "a keycloak source must leave every object outside the audit ones byte for byte the same"
+
+# Flag off: with only v1 sources none of it renders (no reader, no store, no
+# feature gate, no host path).
+[ -z "$(yq -N 'select(.metadata.name == "test-audit-keycloak-reader") | .kind' <<<"$SRC_OUT")" ] \
+  && [ "$(cfg '[.receivers | keys[] | select(test("^file_log"))] | length')" = "0" ] \
+  && [ "$(cfg '.service.extensions')" = '["health_check"]' ] \
+  && [ "$(jq -c '.spec.containers[0].args' <<<"$collector_pod")" = '["--config=/conf/config.yaml"]' ] \
+  && [ "$(jq -c '.spec.containers[0].securityContext.runAsUser' <<<"$collector_pod")" = 'null' ] \
+  || fail "with only v1 sources there must be no Keycloak reader, and the collector must have no log reader, no position store, no feature gate and run as its pod's non-root user"
+
+# What a keycloak source refuses.
+kc() { printf '{"namespace":"%s","app":"%s","format":"keycloak"}' "$@"; }
+assert_render_fails "a keycloak source with a port must be refused" \
+  'audit.sources: app "keycloak" has format keycloak, which reads pod logs and takes no port' \
+  --set audit.enabled=true --set-json "audit.sources=[$(src keycloak keycloak keycloak 4320)]"
+assert_render_fails "two keycloak sources for one namespace must be refused" \
+  'audit.sources: namespace "keycloak" is listed with format keycloak by both "keycloak" and "kc2"' \
+  --set audit.enabled=true --set-json "audit.sources=[$(kc keycloak keycloak),$(kc keycloak kc2)]"
+for bad in '' '*' 'kc_' 'kc/' 'KC-' '-kc'; do
+  assert_render_fails "a keycloak pod prefix of [${bad}] must be refused" \
+    "of app \"keycloak\" must be the start of Keycloak's pod names" \
+    --set audit.enabled=true --set-json "audit.sources=[{\"namespace\":\"keycloak\",\"app\":\"keycloak\",\"format\":\"keycloak\",\"pod\":\"${bad}\"}]"
+done
+for bad in '' '*' 'Keycloak' 'kc_x' 'kc/x'; do
+  assert_render_fails "a keycloak container of [${bad}] must be refused" \
+    "of app \"keycloak\" must be the name of Keycloak's container" \
+    --set audit.enabled=true --set-json "audit.sources=[{\"namespace\":\"keycloak\",\"app\":\"keycloak\",\"format\":\"keycloak\",\"container\":\"${bad}\"}]"
+done
+assert_render_fails "a keycloak source with no position folder must be refused" \
+  'audit.keycloakReader.positionHostPath must be an absolute path' \
+  --set audit.enabled=true --set-json "audit.sources=[$(kc keycloak keycloak)]" --set audit.keycloakReader.positionHostPath=
+for bad in var/lib/audit ./audit /var/lib/../../etc /var/lib/.. /var/./lib /var//lib /var/lib/; do
+  assert_render_fails "a position folder of ${bad} must be refused" \
+    "audit.keycloakReader.positionHostPath must be an absolute path on the node with no . or .. part, got \"${bad}\"" \
+    --set audit.enabled=true --set-json "audit.sources=[$(kc keycloak keycloak)]" --set "audit.keycloakReader.positionHostPath=${bad}"
+done
+# Two keycloak sources for two namespaces: two readers, one store.
+KC_TWO_OUT="$(helm template test "$CHART" --namespace default --set nebariapp.enabled=false --set audit.enabled=true \
+  --set-json "audit.sources=[$(kc keycloak keycloak),$(kc idp idp)]")"
+[ "$(yq '.data."config.yaml"' <<<"$(yq 'select(.kind == "ConfigMap" and .metadata.name == "test-audit-keycloak-reader")' <<<"$KC_TWO_OUT")" | yq -o json -I0 '[.receivers[].include[0]]')" \
+  = '["/var/log/pods/idp_keycloak-keycloakx-*_*/keycloak/*.log*","/var/log/pods/keycloak_keycloak-keycloakx-*_*/keycloak/*.log*"]' ] \
+  || fail "each keycloak source must read its own namespace only"
+
 # `helm upgrade --reuse-values` from 0.3.2 replaces this chart's defaults with
 # the old release's, which have no audit or lokiAudit key. That must render
 # nothing new and not fail (Helm leaves a dependency on when its condition key
@@ -1064,6 +1301,78 @@ uids_for() {
   = '["nebari-audit-tapas-metrics-missing","nebari-audit-collector-metrics-missing"]' ] \
   || fail "a source with app tapas, in any position, must render both absence rules"
 [ "$(uids_for)" = '[]' ] || fail "with no audit.sources neither absence rule may render"
+
+# The Keycloak reader's alerts, beside the others, only with a keycloak
+# source: its rejects, its dropped events, a reader that is stuck, readers that
+# find no Keycloak log and their absence, all on the reader's own job.
+# The other rules are those of the same v1 sources without it.
+kc_rules_json="$(yq -o json -I0 "$audit_alerts" <<<"$KC_OUT" | jq -r '.data."nebari-audit.yaml" // ""' | yq -o json -I0 .)"
+kc_v1_rules_json="$(yq -o json -I0 "$audit_alerts" <<<"$KC_V1_OUT" | jq -r '.data."nebari-audit.yaml" // ""' | yq -o json -I0 .)"
+kc_rule() { jq -c ".groups[].rules[] | select(.uid == \"$1\") | $2" <<<"$kc_rules_json"; }
+kc_uids='["nebari-audit-keycloak-rejects","nebari-audit-keycloak-dropped","nebari-audit-keycloak-stuck","nebari-audit-keycloak-no-log","nebari-audit-keycloak-metrics-missing"]'
+[ "$(jq -c '[.groups[].rules[].uid]' <<<"$kc_rules_json")" \
+  = '["nebari-audit-oldest-waiting","nebari-audit-set-aside","nebari-audit-rejects","nebari-audit-tapas-metrics-missing","nebari-audit-collector-metrics-missing","nebari-audit-keycloak-rejects","nebari-audit-keycloak-dropped","nebari-audit-keycloak-stuck","nebari-audit-keycloak-no-log","nebari-audit-keycloak-metrics-missing"]' ] \
+  || fail "a keycloak source must add the Keycloak reader's five rules, got $(jq -c '[.groups[].rules[].uid]' <<<"$kc_rules_json")"
+[ "$(jq -c --argjson k "$kc_uids" '[.groups[].rules[] | select(.uid as $u | $k | index($u) | not)]' <<<"$kc_rules_json")" = "$(jq -c '[.groups[].rules[]]' <<<"$kc_v1_rules_json")" ] \
+  || fail "a keycloak source must not change the other rules"
+# Grafana refuses a rule uid of over 40 characters, and then does not start.
+long_uids="$(jq -r '.groups[].rules[].uid | select(length > 40 or (test("^[A-Za-z0-9_-]+$") | not))' <<<"$kc_rules_json")"
+[ -z "$long_uids" ] || fail "Grafana does not start with an alert rule uid of over 40 characters: ${long_uids//$'\n'/, }"
+# Rejects: the collector's rule on the reader's job, with Keycloak's advice.
+kc_uptime_x='otelcol_process_uptime{job="nebari-audit-keycloak-reader"}'
+kc_rejects_x='otelcol_exporter_sent_log_records{job="nebari-audit-keycloak-reader",exporter=~"debug/.+"}'
+kc_rejects_expr="sum by (app, rule) (label_replace(label_replace(sum by (exporter) ( (${kc_rejects_x} unless ${kc_rejects_x} offset 5m and on (job, instance) (${kc_uptime_x} offset 5m or ${kc_uptime_x} < 600)) or increase(${kc_rejects_x}[5m])), \"app\", \"\$1\", \"exporter\", \"debug/([^.]+)\\\\..+\"), \"rule\", \"\$1\", \"exporter\", \"debug/[^.]+\\\\.(.+)\"))"
+[ "$(kc_rule nebari-audit-keycloak-rejects '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')" \
+  = "$(jq -cn --arg e "$kc_rejects_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s","OK","Error"]')" ] \
+  || fail "nebari-audit-keycloak-rejects must fire on any reject the Keycloak reader counted, by app and rule"
+kc_rejects_text="$(kc_rule nebari-audit-keycloak-rejects '.annotations.description')"
+grep -q 'kubectl logs -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-keycloak-reader -c reader' <<<"$kc_rejects_text" \
+  && grep -q 'keycloak.unparsed' <<<"$kc_rejects_text" && grep -q 'console format' <<<"$kc_rejects_text" \
+  || fail "nebari-audit-keycloak-rejects must say to check Keycloak's log format for keycloak.unparsed, and how to read the reader's record"
+dropped_x='otelcol_exporter_send_failed_log_records{job="nebari-audit-keycloak-reader",exporter=~"otlp_http/audit-loki\\..+",error_permanent="true"}'
+dropped_expr="sum by (app, error_type) (label_replace(sum by (exporter, error_type) ( (${dropped_x} unless ${dropped_x} offset 5m and on (job, instance) (${kc_uptime_x} offset 5m or ${kc_uptime_x} < 600)) or increase(${dropped_x}[5m])), \"app\", \"\$1\", \"exporter\", \"otlp_http/audit-loki\\\\.(.+)\"))"
+dropped_rule="$(kc_rule nebari-audit-keycloak-dropped '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')"
+[ "$dropped_rule" = "$(jq -cn --arg e "$dropped_expr" '["mimir",$e,"threshold","A","gt",0,"C","0s","OK","Error"]')" ] \
+  || fail "nebari-audit-keycloak-dropped must fire on any Keycloak event the audit Loki refused for good, by app and status, got ${dropped_rule}"
+grep -q 'kubectl logs -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-keycloak-reader -c reader' <<<"$(kc_rule nebari-audit-keycloak-dropped '.annotations.description')" \
+  || fail "nebari-audit-keycloak-dropped must say how to read the reader's record of the drop"
+[ "$(kc_rule nebari-audit-keycloak-metrics-missing '[(.data[] | select(.refId == "A") | .model.expr), .for, .noDataState]')" \
+  = '["absent_over_time(otelcol_process_uptime{job=\"nebari-audit-keycloak-reader\"}[5m])","1m","OK"]' ] \
+  || fail "nebari-audit-keycloak-metrics-missing must fire when the reader's metrics stop for 5 minutes"
+# A reader that cannot deliver (the audit Loki gone, or its DNS or egress
+# rule not matching) retries forever and counts nothing: its sending queue
+# then never empties. Fires when a reader's queue has not been empty for 5
+# minutes, then 1m pending.
+stuck_x='otelcol_exporter_queue_size{job="nebari-audit-keycloak-reader",exporter=~"otlp_http/audit-loki\\..+"}'
+stuck_expr="max by (app) (label_replace(min_over_time(${stuck_x}[5m]), \"app\", \"\$1\", \"exporter\", \"otlp_http/audit-loki\\\\.(.+)\"))"
+[ "$(kc_rule nebari-audit-keycloak-stuck '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')" \
+  = "$(jq -cn --arg e "$stuck_expr" '["mimir",$e,"threshold","A","gt",0,"C","1m","OK","Error"]')" ] \
+  || fail "nebari-audit-keycloak-stuck must fire when a reader's sending queue has not been empty for 5 minutes, got $(kc_rule nebari-audit-keycloak-stuck '.data[0].model.expr')"
+stuck_text="$(kc_rule nebari-audit-keycloak-stuck '.annotations.description')"
+grep -q 'kubectl logs -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-keycloak-reader -c reader' <<<"$stuck_text" \
+  && grep -q 'audit.keycloakReader.dns' <<<"$stuck_text" && grep -q 'rotat' <<<"$stuck_text" \
+  || fail "nebari-audit-keycloak-stuck must say what to check (the reader's log, audit.keycloakReader.dns) and that rotation loses the waiting lines"
+grep -q '40 log lines a second' <<<"$stuck_text" && grep -q 'containerLogMaxSize' <<<"$stuck_text" \
+  || fail "nebari-audit-keycloak-stuck must say from what rate it is too late, and what to raise (containerLogMaxSize)"
+# Readers that read no Keycloak log (a source that names no pod, files the
+# node does not let them open, no Keycloak): nothing queues, nothing is
+# rejected or dropped, and their metrics are there. The gauge is 0 then, and
+# always 0 on a node without Keycloak, so the rule takes the highest of all.
+no_log_expr='max(max_over_time(otelcol_fileconsumer_open_files{job="nebari-audit-keycloak-reader"}[10m]))'
+[ "$(kc_rule nebari-audit-keycloak-no-log '[(.data[] | select(.refId == "A") | .datasourceUid, .model.expr), (.data[] | select(.datasourceUid == "__expr__") | .model.type, .model.expression, .model.conditions[0].evaluator.type, .model.conditions[0].evaluator.params[0]), .condition, .for, .noDataState, .execErrState]')" \
+  = "$(jq -cn --arg e "$no_log_expr" '["mimir",$e,"threshold","A","lt",1,"C","1m","OK","Error"]')" ] \
+  || fail "nebari-audit-keycloak-no-log must fire when no reader has had a file open for 10 minutes, got $(kc_rule nebari-audit-keycloak-no-log '[.data[0].model.expr, .for, .noDataState]')"
+no_log_text="$(kc_rule nebari-audit-keycloak-no-log '.annotations.description')"
+for word in '`namespace`' '`pod`' '`container`' 'audit.sources' 'SELinux' 'Keycloak runs' 'audit.keycloakReader.tolerations' 'one bad node among several' 'one of two keycloak sources' \
+  'kubectl get pods -n default -l app.kubernetes.io/instance=test,app.kubernetes.io/name=audit-keycloak-reader -o wide'; do
+  grep -qF -- "$word" <<<"$no_log_text" || fail "nebari-audit-keycloak-no-log must name ${word}"
+done
+for uid in nebari-audit-keycloak-rejects nebari-audit-keycloak-dropped nebari-audit-keycloak-stuck nebari-audit-keycloak-no-log nebari-audit-keycloak-metrics-missing; do
+  [ -z "$(src_rule "$uid" '.uid')" ] || fail "without a keycloak source ${uid} must not render"
+done
+# A keycloak source alone: the reader's rules, no rule of the collector's path.
+[ "$(uids_for --set-json 'audit.sources=[{"namespace":"keycloak","app":"keycloak","format":"keycloak"}]')" = '["nebari-audit-keycloak-metrics-missing"]' ] \
+  || fail "with only a keycloak source the collector absence rule must not render, and the reader's must"
 
 # Grafana loads the rules before it starts and signs in with nothing to do it:
 # they still load after an admin changes the password in the UI.

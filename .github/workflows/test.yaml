@@ -38,6 +38,27 @@ jobs:
       - name: Run the audit collector against the format's test events
         run: bash chart/tests/audit-collector.sh
 
+  # The Keycloak reader (format keycloak sources), in Docker: Keycloak 26.8.1's lines
+  # on a node folder, the audit Loki, a restart, and an outage longer than the
+  # exporter's default retry limit (5 minutes).
+  audit-keycloak:
+    name: audit keycloak
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@8e8c483db84b4bee98b60c0593521ed34d9990e8  # v6.0.1
+
+      - name: Install Helm
+        run: |
+          curl -fsSL https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-3 | bash
+
+      - name: Update Helm dependencies
+        run: helm dependency update chart
+
+      - name: Run the Keycloak reader
+        run: bash chart/tests/audit-keycloak.sh
+
   test:
     name: test (${{ matrix.mimir-mode }} mimir)
     runs-on: ubuntu-latest
