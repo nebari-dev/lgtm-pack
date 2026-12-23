@@ -13,7 +13,7 @@ subchart's own documentation.
 |---|---|---|---|
 | `grafana.*` | grafana-community/grafana | 15.5.0 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/grafana) |
 | `loki.*` | grafana-community/loki | 22.6.0 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
-| `lokiAudit.*` | grafana-community/loki (the audit Loki, with `audit.enabled`) | 22.5.0, image pinned to the shared Loki's (3.7.11) | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
+| `lokiAudit.*` | grafana-community/loki (the audit Loki, with `audit.enabled`) | 22.6.0, image pinned to the shared Loki's (3.7.11) | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/loki) |
 | `tempo.*` | grafana-community/tempo | 3.2.2 | [values](https://github.com/grafana-community/helm-charts/tree/main/charts/tempo) |
 | `mimir-distributed.*` | grafana/mimir-distributed | 6.2.3 | [values](https://github.com/grafana/mimir/tree/main/operations/helm/charts/mimir-distributed) |
 | `promtail.*` | grafana/promtail | 6.17.1 | [values](https://github.com/grafana/helm-charts/tree/main/charts/promtail) |

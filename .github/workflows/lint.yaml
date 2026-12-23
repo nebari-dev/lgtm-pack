@@ -35,3 +35,6 @@ jobs:
 
       - name: Template rendering assertions (both modes)
         run: bash chart/tests/assert-rendering.sh
+
+      - name: The packaged chart renders what its folder renders
+        run: bash chart/tests/assert-package.sh
