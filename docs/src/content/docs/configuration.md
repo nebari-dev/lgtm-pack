@@ -72,9 +72,9 @@ To turn it on:
 3. Confirm the rules loaded: in Grafana, **Alerting > Alert rules** lists the group
    `nebari-audit` in the Nebari folder (five rules with a `tapas` source listed, four with only other `v1` sources, three with none, and five more with a `keycloak` source), or
    `GET /api/v1/provisioning/alert-rules` as an admin lists the `nebari-audit-*` uids.
-4. Give the alerts somewhere to go: Grafana's default notification policy sends to a
-   default email contact point with no address, so set a contact point and policy
-   (**Alerting > Contact points**) or the alerts show only in Grafana.
+4. Give the alerts somewhere to go, and check that a test message reaches a person. Until you
+   do, the alerts show only in Grafana and nobody is told that the audit log has stopped. See
+   [Send the audit alerts to someone](#send-the-audit-alerts-to-someone).
 
 ### `audit.sources`: who may send audit events
 
@@ -339,6 +339,191 @@ deleteRules:
 This is the list for `audit.enabled` off. For a removed source, list only its rules: the five
 `nebari-audit-keycloak-*` for the last `keycloak` source, `nebari-audit-tapas-metrics-missing` for
 `tapas`, and `nebari-audit-collector-metrics-missing` for the last `v1` source.
+
+### Send the audit alerts to someone
+
+An audit log can stop without anything else breaking: people keep working, and the gap shows
+only when somebody needs the events. The audit alerts are there to catch that, but Grafana has
+nowhere to send them by default. Its default contact point is empty, so an alert fires, shows
+in Grafana, and nobody hears about it. Set a destination as part of turning audit on.
+
+Every audit alert has the label `component: audit`, so you can send them to one place and leave
+other alerts as they are.
+
+There are two ways to do it:
+
+- **With persistent storage for Grafana:** turn storage on, then set the destination in the UI.
+  This suits most installs.
+- **Without storage:** set it [in a file](#set-it-in-a-file-instead). Do not use the UI: this
+  chart runs Grafana without storage by default, and then contact points and policies set in the
+  UI are lost whenever Grafana gets a new pod: on an upgrade, when its node is replaced, or after
+  `kubectl rollout restart`. The alert rules come back, the destination does not, and nothing
+  warns you.
+
+#### Turn on storage for Grafana
+
+Do this before you set anything in the UI:
+
+```yaml
+grafana:
+  persistence:
+    enabled: true
+    size: 1Gi
+  deploymentStrategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+```
+
+`maxSurge: 0` stops the old pod before starting the new one, so Grafana is down for a short time
+on each restart. A `ReadWriteOnce` volume can be mounted on one node only, so with the default
+rolling update a new pod on another node would wait forever. `type: Recreate` does the same on a
+new install, but Kubernetes refuses it on an existing one that Argo CD deploys with server-side
+apply. Turning storage on starts Grafana with a new database, so anything already set in the UI
+is lost this once.
+
+After the upgrade, check that the claim is `Bound` before you go on:
+
+```bash
+kubectl -n monitoring get pvc <release>-grafana
+```
+
+#### Set it in the UI
+
+Only with storage on, as above. You need the Grafana `Admin` role.
+
+1. Set up what the contact point needs: see [Amazon SNS](#amazon-sns) or [Email](#email).
+   Grafana has contact points for Slack, PagerDuty and others too.
+2. Go to **Alerting > Notification configuration > Contact points** and select
+   **New contact point**. Name it `audit-alerts`, pick the integration and fill in its settings.
+3. Select **Test**, then **Send test notification**. Check that the message arrived where a
+   person will read it: Grafana only knows that the service accepted it. Then select
+   **Save contact point**.
+4. On the **Notification policies** tab, select **Add route** on the default policy. Set the
+   label to `component`, the operator to `=`, the value to `audit`, and the contact point to
+   `audit-alerts`, then select **Add route**. Without this step the contact point stays unused.
+
+Repeat the test after an upgrade, and when the people who get the alerts change.
+
+#### Amazon SNS
+
+On AWS, Grafana can publish to an SNS topic with its pod's IAM role, so there is no password to
+store and no mail server to run. SNS then emails everyone subscribed to the topic.
+
+1. Create the topic and subscribe each person:
+
+   ```bash
+   aws sns create-topic --name nebari-audit-alerts
+   aws sns subscribe --topic-arn <topic ARN> --protocol email \
+     --notification-endpoint person@example.com
+   ```
+
+   AWS sends each person a confirmation email. Nothing reaches them until they select its link.
+2. Create an IAM role that may publish to this topic only. For EKS Pod Identity, its trust
+   policy and permissions are:
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Principal": {"Service": "pods.eks.amazonaws.com"},
+       "Action": ["sts:AssumeRole", "sts:TagSession"]
+     }]
+   }
+   ```
+
+   ```json
+   {
+     "Version": "2012-10-17",
+     "Statement": [{
+       "Effect": "Allow",
+       "Action": "sns:Publish",
+       "Resource": "<topic ARN>"
+     }]
+   }
+   ```
+
+3. Give the role to Grafana's ServiceAccount, `<release>-grafana`, then restart Grafana. A pod
+   gets its Pod Identity credentials only when it is created.
+
+   ```bash
+   aws eks create-pod-identity-association --cluster-name <cluster> \
+     --namespace monitoring --service-account <release>-grafana --role-arn <role ARN>
+   kubectl -n monitoring rollout restart deployment/<release>-grafana
+   ```
+
+   The cluster needs the EKS Pod Identity Agent add-on. With IRSA instead, set
+   `grafana.serviceAccount.annotations` to the role.
+4. In the contact point, choose **AWS SNS**, set **SNS topic ARN**, and under
+   **SigV4 Authentication** select **Add** and set **Region**. Leave the access key and secret
+   key empty, so that Grafana uses the pod's role.
+
+If the test fails with an access error, check that the association names the right ServiceAccount
+and that Grafana's pod is newer than the association. If it succeeds but no email arrives, check
+that the subscription is confirmed.
+
+#### Email
+
+Grafana sends email through an SMTP server that you provide. Amazon SES works too, with an SMTP
+username and password: Grafana cannot send through SES with an IAM role. Put the login in a
+Secret with the keys `user` and `password`, and set the server:
+
+```yaml
+grafana:
+  smtp:
+    existingSecret: grafana-smtp
+  grafana.ini:
+    smtp:
+      enabled: true
+      host: smtp.example.com:587
+      from_address: grafana@example.com
+```
+
+In the contact point, choose **Email** and set **Addresses**. Without the SMTP settings, an email
+contact point can still be saved, but Grafana only logs `SMTP not configured` for each alert.
+
+#### Set it in a file instead
+
+If you deploy from Git, or run Grafana without storage, put the destination in a ConfigMap in
+Grafana's namespace. Grafana loads it the same way as the audit alert rules, each time it starts,
+so it survives a new pod. The UI then shows it but cannot change it.
+
+```yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: audit-alert-destination
+  namespace: monitoring
+  labels:
+    grafana_alert: "1"
+data:
+  audit-alert-destination.yaml: |
+    apiVersion: 1
+    contactPoints:
+      - orgId: 1
+        name: audit-alerts
+        receivers:
+          - uid: audit-alerts
+            type: sns
+            settings:
+              topic_arn: <topic ARN>
+              sigv4:
+                region: <region>
+    policies:
+      - orgId: 1
+        receiver: audit-alerts
+        group_by: [grafana_folder, alertname]
+```
+
+For email, use `type: email` and `settings: {addresses: person@example.com}`. Restart Grafana to
+load it, then send a test from the contact point in the UI. Two things to know first:
+
+- `policies` replaces the whole notification policy tree, including policies set in the UI. The
+  one above sends every Grafana alert to this contact point, not only the audit ones.
+- Grafana does not start if the file has a mistake, such as a policy naming a contact point that
+  does not exist. Try a change on a test cluster first.
 
 ## `mimir` — monolithic Mimir
 
