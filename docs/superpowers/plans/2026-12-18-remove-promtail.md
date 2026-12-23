@@ -536,7 +536,9 @@ The Nodes dashboard's queries returned data for one node when run against Mimir 
 | CI | Not run on GitHub yet. Every step of the `test` job run in order on kind, monolithic mode: all passed, about 5 minutes. Promtail on: marker counted 1 under `namespace`, 0 under `k8s_namespace_name`. Promtail off: second marker counted 1 under `k8s_namespace_name`, 0 under `namespace`. Collector's own logs: 0. The checks failed as intended for a wrong marker, for both shippers on, for the collector's own logs included, and for query errors. Distributed mode and k3d wait for the PR |
 | Tilt | `tilt ci` from a clean k3d cluster: exit 0, collector 1/1 Ready with the override in effect, `{namespace="default"}` returned lines through Grafana's Loki data source; with Promtail off, `{k8s_namespace_name="default"}` did. Two things that predate this slice got in the way: `make up` never starts Tilt, because its `pgrep -f "tilt up"` matches its own shell, and Grafana needs an OIDC Secret nothing creates locally. Tilt was started directly and a dummy Secret was made. Both are fixed in this slice's PR, as their own commit; after that, `make up` on a clean machine started Tilt, Grafana was 3/3 Ready with no Secret, the collector 1/1 Ready, and `{namespace="default"}` returned lines. A second `make up` reported Tilt as running |
 
-**Re-pin before merge:** NIC#849 is not merged. Regenerate from the merged NIC commit before this slice's PR merges.
+**CI on the PR (2026-12-22, commit `ebd70c6`, run 51154384830):** green in both Mimir modes on k3d. In each, the first marker counted 1 under `namespace` and 0 under `k8s_namespace_name`, the second 1 under `k8s_namespace_name` and 0 under `namespace`, and the collector's own logs 0.
+
+**Re-pinned (2026-12-23):** NIC#849 merged as `084967e9`, and the fixture is regenerated from it. Only the commit id changed; the values are the same.
 
 **Found during Task 18:** when `promtail.enabled` goes to `false`, the collector ships old lines again if its `filelog` receiver has stored offsets, because it then ignores `start_at: end` and reads files it does not know from the beginning. Tested on kind with chart 0.143.0:
 | Collector history before the pin is removed | Old line shipped again |
@@ -750,7 +752,7 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 | 5 | 14 | Journey 5 query groups `by (node)` before and after | Baseline groups by `kubernetes_io_hostname` | The series carry no `node` label until NIC#854 | yes (2026-12-22) |
 | 6, 8, 9 | - | Promtail removed in 0.4.0, on Loki chart 6.53.0 | Removed in 0.5.0, on Loki chart 22.6.0 | lgtm-pack#60 takes 0.4.0 for the dependency bumps | yes (2026-12-22) |
 | 8 | 25 | Upgrade-stop test starts from the published 0.3.2 | Starts from the published 0.4.0 | The test uses `--reuse-values`, which lgtm-pack#60 rules out when upgrading from 0.3.2 or earlier | yes (2026-12-22) |
-| 7 | 17 | NIC `main` commit that contains Slice 3 | Pinned at `bd5d12b2`, the head of NIC#849 | NIC#849 is not merged; re-pin before the PR merges | yes (2026-12-22) |
+| 7 | 17 | NIC `main` commit that contains Slice 3 | Pinned at `bd5d12b2`, the head of NIC#849 | NIC#849 was not merged; re-pinned to its merge commit `084967e9` on 2026-12-23 | yes (2026-12-22) |
 | 7 | 17 | The fixture is NIC's rendered text | Em dashes in NIC's comments become hyphens | This repo writes no em dashes; parsed values are identical | yes (2026-12-22) |
 | 7 | 18 | Marker query over the whole namespace after a fixed 30 s | Query selects the marker pod, polls, then checks the count again 30 s later | Loki logs the queries it runs, so a retried namespace query counts Loki's own line | yes (2026-12-22) |
 | 7 | 18 | New steps after "Verify rollout Job ran successfully" | After the Grafana tests | One Grafana test only works in the first five minutes after Grafana starts | yes (2026-12-22) |
