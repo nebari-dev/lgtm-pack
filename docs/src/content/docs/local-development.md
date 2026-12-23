@@ -53,6 +53,42 @@ Two guardrails worth knowing about:
 
 The chart is deployed to the `default` namespace locally, not `monitoring`.
 
+## The collector
+
+Tilt also installs the OpenTelemetry collector that Nebari Infrastructure Core (NIC) runs,
+as the DaemonSet `opentelemetry-collector-agent` in the `monitoring` namespace. It starts
+with the pack's override ConfigMap, `opentelemetry-collector-overrides`, and sends to the
+local Loki, Tempo and Mimir.
+
+Its chart version and values come from two generated files in `dev/nic-collector/`:
+`source.env` (the NIC commit and the collector chart version) and `values-local.yaml`
+(NIC's values as rendered for its `local` provider). Do not edit them by hand. To move to
+another NIC commit, run this with a NIC checkout that has it (needs `git` and `go`), then
+review the diff:
+
+```bash
+NIC_DIR=../nebari-infrastructure-core scripts/regenerate-nic-collector-fixture.sh <nic-ref>
+```
+
+With the chart defaults, Promtail ships the container logs, and the override limits the
+collector's logs pipeline to OTLP. To have the collector ship them instead, add this to
+`dev/values.yaml`:
+
+```yaml
+promtail:
+  enabled: false
+```
+
+The collector reads the override only when it starts. If the stack was already running,
+restart it after Tilt has applied the change (and again after you change it back):
+
+```bash
+kubectl -n monitoring rollout restart daemonset/opentelemetry-collector-agent
+```
+
+Logs shipped by the collector carry other labels: query `{k8s_namespace_name="default"}`
+in place of `{namespace="default"}`.
+
 ## Working on the chart
 
 Tilt watches `chart/` and re-runs `helm template` on every save, so editing a template or a

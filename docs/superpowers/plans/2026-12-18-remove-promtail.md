@@ -504,6 +504,7 @@ The Nodes dashboard's queries returned data for one node when run against Mimir 
 
 **Files:** gitops `apps/pack-values/lgtm-pack.yaml` (`promtail: {enabled: false}` with a comment: keep through 0.5.0 so a rollback to 0.3.2 or 0.4.0 does not bring Promtail back; remove in a later cleanup)
 
+- [ ] **Step 0: Stored offsets (read-only):** list `/var/lib/otelcol` on every node. Any offset file there means the collector read files before the override pinned it, so the cutover ships the log lines still on that node once more (Slice 7, "Found during Task 18"). Every node empty: go on. Any node not empty: stop and ask before the cutover.
 - [ ] **Step 1: Baseline (30 min before):** Loki received bytes rate, `sum by (reason) (increase(loki_discarded_samples_total[30m]))`, `otelcol_exporter_send_failed_log_records_total`, collector memory per pod against 512Mi. Start the journey 3 counter pod.
 - [ ] **Step 2:** Merge after go-ahead. Promtail pruned; override exporters-only; rollout hook restarts the collector.
 - [ ] **Step 3:** Every 10 minutes for 60 minutes, the same queries. Any abort criterion met: set `promtail.enabled: true`, merge, record what was seen, stop the slice and ask.
@@ -526,6 +527,27 @@ The Nodes dashboard's queries returned data for one node when run against Mimir 
 | render | `bash chart/tests/assert-rendering.sh` | pass |
 | CI | `test.yaml` on the PR, both Mimir modes | green, including the new marker and own-logs steps |
 | Tilt | `make up`, then the local-development doc's log query | collector Ready in `monitoring`; query returns lines |
+
+**Validation evidence (2026-12-22, working tree on `main` 7b5c125, NIC pinned at `bd5d12b2`, the head of NIC#849):**
+| Step | Result |
+|---|---|
+| regenerate | Script run twice at the pin: no difference. Bad argument, unknown ref and render failure each stop with a message and leave the files alone |
+| render | `assert-rendering.sh` and both `helm lint` commands pass; `go vet` and `go test` in `scripts/render-nic-values` pass |
+| CI | Not run on GitHub yet. Every step of the `test` job run in order on kind, monolithic mode: all passed, about 5 minutes. Promtail on: marker counted 1 under `namespace`, 0 under `k8s_namespace_name`. Promtail off: second marker counted 1 under `k8s_namespace_name`, 0 under `namespace`. Collector's own logs: 0. The checks failed as intended for a wrong marker, for both shippers on, for the collector's own logs included, and for query errors. Distributed mode and k3d wait for the PR |
+| Tilt | `tilt ci` from a clean k3d cluster: exit 0, collector 1/1 Ready with the override in effect, `{namespace="default"}` returned lines through Grafana's Loki data source; with Promtail off, `{k8s_namespace_name="default"}` did. Two things that predate this slice got in the way: `make up` never starts Tilt, because its `pgrep -f "tilt up"` matches its own shell, and Grafana needs an OIDC Secret nothing creates locally. Tilt was started directly and a dummy Secret was made. Both are fixed in this slice's PR, as their own commit; after that, `make up` on a clean machine started Tilt, Grafana was 3/3 Ready with no Secret, the collector 1/1 Ready, and `{namespace="default"}` returned lines. A second `make up` reported Tilt as running |
+
+**CI on the PR (2026-12-22, commit `ebd70c6`, run 51154384830):** green in both Mimir modes on k3d. In each, the first marker counted 1 under `namespace` and 0 under `k8s_namespace_name`, the second 1 under `k8s_namespace_name` and 0 under `namespace`, and the collector's own logs 0.
+
+**Re-pinned (2026-12-23):** NIC#849 merged as `084967e9`, and the fixture is regenerated from it. Only the commit id changed; the values are the same.
+
+**Found during Task 18:** when `promtail.enabled` goes to `false`, the collector ships old lines again if its `filelog` receiver has stored offsets, because it then ignores `start_at: end` and reads files it does not know from the beginning. Tested on kind with chart 0.143.0:
+| Collector history before the pin is removed | Old line shipped again |
+|---|---|
+| Pinned since its first start (no offsets stored) | no |
+| Ran without the pin first | yes, once |
+| Ran without the pin first, `/var/lib/otelcol` cleared before the pin is removed | no |
+
+This reaches any cluster whose collector starts before lgtm-pack is installed, which is the usual order.
 
 ### Task 17: Fixture and its regenerate script
 **Rating:** routine
@@ -668,7 +690,7 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 ### Task 26: Documentation for 0.5.0
 **Rating:** routine
 
-**Files:** `docs/src/content/docs/deployment.md` ("Upgrading from 0.4.0 or earlier", beside the 0.3.2 section from lgtm-pack#60: required NIC version from Task 20, move to 0.3.2 or later before that NIC, the label mapping table `namespace -> k8s_namespace_name`, `pod -> k8s_pod_name`, `container -> k8s_container_name`, `service_name`, `app`, `job` with what each becomes, removed keys `promtail.*` and `rbac.promtail.create`, the check and its opt-out, the `monitoring`-namespace-missing error, a filter query); `otel-collector.md` (container log path, the check, bring-your-own collector with a complete `filelog` to `otlphttp` config, checkpoint folder `/var/lib/otelcol` survives reboots and uninstall, the override rule and connector-fed pipelines with the spec's routing example marked "not built"); `index.md:37`, `architecture.md:20-46`, `configuration.md:18,40-51,179`, `getting-started.md:52,110-115`, `local-development.md:44,79-80` (Promtail removed, new labels); `docs/architecture/contracts.md`, `docs/architecture/patterns.md` (override rule entry: back to exporters only)
+**Files:** `docs/src/content/docs/deployment.md` ("Upgrading from 0.4.0 or earlier", beside the 0.3.2 section from lgtm-pack#60: required NIC version from Task 20, move to 0.3.2 or later before that NIC, the label mapping table `namespace -> k8s_namespace_name`, `pod -> k8s_pod_name`, `container -> k8s_container_name`, `service_name`, `app`, `job` with what each becomes, removed keys `promtail.*` and `rbac.promtail.create`, the check and its opt-out, the `monitoring`-namespace-missing error, a filter query, and the one-time repeat: where the collector ran before lgtm-pack was installed, lines still in the nodes' log files are shipped once more after the upgrade, under the new labels; nothing clears the stored offsets automatically, and the page says how to check `/var/lib/otelcol` first); `otel-collector.md` (container log path, the check, bring-your-own collector with a complete `filelog` to `otlphttp` config, checkpoint folder `/var/lib/otelcol` survives reboots and uninstall, the override rule and connector-fed pipelines with the spec's routing example marked "not built"); `index.md:37`, `architecture.md:20-46`, `configuration.md:18,40-51,179`, `getting-started.md:52,110-115`, `local-development.md:44,79-80` (Promtail removed, new labels); `docs/architecture/contracts.md`, `docs/architecture/patterns.md` (override rule entry: back to exporters only)
 
 - [ ] **Step 1:** Write. **Step 2:** Journey 9 and 11 walks on k3d per Validation; fix the docs where a step does not work as written. **Step 3:** `make docs-build && make docs-check-links`. **Step 4: Commit:** `git commit -m "Document the 0.5.0 upgrade and bring-your-own collectors"`
 
@@ -730,3 +752,10 @@ lgtm-pack: DaemonSet $NS/$DS not found after 5m. Container logs reach Loki only 
 | 5 | 14 | Journey 5 query groups `by (node)` before and after | Baseline groups by `kubernetes_io_hostname` | The series carry no `node` label until NIC#854 | yes (2026-12-22) |
 | 6, 8, 9 | - | Promtail removed in 0.4.0, on Loki chart 6.53.0 | Removed in 0.5.0, on Loki chart 22.6.0 | lgtm-pack#60 takes 0.4.0 for the dependency bumps | yes (2026-12-22) |
 | 8 | 25 | Upgrade-stop test starts from the published 0.3.2 | Starts from the published 0.4.0 | The test uses `--reuse-values`, which lgtm-pack#60 rules out when upgrading from 0.3.2 or earlier | yes (2026-12-22) |
+| 7 | 17 | NIC `main` commit that contains Slice 3 | Pinned at `bd5d12b2`, the head of NIC#849 | NIC#849 was not merged; re-pinned to its merge commit `084967e9` on 2026-12-23 | yes (2026-12-22) |
+| 7 | 17 | The fixture is NIC's rendered text | Em dashes in NIC's comments become hyphens | This repo writes no em dashes; parsed values are identical | yes (2026-12-22) |
+| 7 | 18 | Marker query over the whole namespace after a fixed 30 s | Query selects the marker pod, polls, then checks the count again 30 s later | Loki logs the queries it runs, so a retried namespace query counts Loki's own line | yes (2026-12-22) |
+| 7 | 18 | New steps after "Verify rollout Job ran successfully" | After the Grafana tests | One Grafana test only works in the first five minutes after Grafana starts | yes (2026-12-22) |
+| 7 | 18 | No lint change | `lint.yaml` runs `go vet` and `go test` for the renderer; the rollout step's comment no longer mentions the stub | The new Go test would not run otherwise | yes (2026-12-22) |
+| 7 | 19 | Collector resource only | The pack's rollout Job also waits for the collector under Tilt | Without it the Job restarts the first pod while it starts, and `tilt ci` fails | yes (2026-12-22) |
+| 7 | 17-19 | One commit per task | Committed at the slice checkpoint | Same ruling as Slices 1 to 4 | yes (2026-12-22) |

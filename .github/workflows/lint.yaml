@@ -38,3 +38,9 @@ jobs:
 
       - name: The packaged chart renders what its folder renders
         run: bash chart/tests/assert-package.sh
+
+      - name: Vet and test the NIC values renderer
+        working-directory: scripts/render-nic-values
+        run: |
+          go vet ./...
+          go test ./...
