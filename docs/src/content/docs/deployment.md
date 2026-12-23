@@ -32,7 +32,7 @@ spec:
   source:
     chart: nebari-lgtm-pack
     repoURL: https://raw.githubusercontent.com/nebari-dev/helm-repository/gh-pages/
-    targetRevision: 0.4.0
+    targetRevision: 0.4.1
     helm:
       releaseName: lgtm-pack
       values: |
