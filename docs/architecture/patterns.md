@@ -52,16 +52,16 @@ A name, namespace or service account is computed by the subchart's own helper wi
 
 **Confirmed:** 2026-12-18
 
-### A chart used twice as a subchart is aliased so that the copy whose helpers must win is parsed last
-`chart/Chart.yaml` (the comment at `alias: lokiAudit`), `chart/tests/assert-rendering.sh` (the shared Loki on/off comparison and `reviewed_loki_helpers`)
+### A chart used twice as a subchart is copied under a second name, not aliased
+`chart/Chart.yaml` (the comment at `lokiAudit`), `chart/audit-loki-chart`, `scripts/update-audit-loki-chart.sh`, `chart/tests/assert-package.sh`
 
-Helm parses all subcharts' templates into one set, in reverse order of their paths, and a later `define` replaces an earlier one of the same name. The shared Loki must not change when the audit Loki is added, so the audit copy's alias sorts after `loki`. The vendored Loki charts' helpers are recorded by checksum, so a bump of either fails the tests until the helper diff has been read.
+An alias is not enough: `helm package` writes each dependency to `charts/<chart name>/`, so two charts of one name end up in one folder and one of them is lost. The copy differs from the original only in its name. Helm also keeps one copy of each named template for all subcharts, so the two must hold the same helpers. `chart/tests/assert-rendering.sh` fails while they differ.
 
-**Confirmed:** 2026-12-18
+**Confirmed:** 2026-12-23
 
 ### Chart behaviour is tested by rendering, with `helm template` and `yq`, and no cluster
 `chart/tests/assert-rendering.sh`
 
-Each rule the chart promises is an assertion over a real render, and a value the chart refuses is a render that must fail with its message.
+Each rule the chart promises is an assertion over a real render, and a value the chart refuses is a render that must fail with its message. People install the package, not the folder, so `chart/tests/assert-package.sh` renders both and compares them.
 
 **Confirmed:** 2026-12-18
