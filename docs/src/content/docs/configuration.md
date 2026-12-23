@@ -370,13 +370,18 @@ grafana:
     enabled: true
     size: 1Gi
   deploymentStrategy:
-    type: Recreate
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
 ```
 
-`Recreate` stops the old pod before the new one starts. A `ReadWriteOnce` volume can be mounted
-on one node only, so with the default rolling update a new pod on another node would wait
-forever. Turning storage on starts Grafana with a new database, so anything already set in the
-UI is lost this once.
+`maxSurge: 0` stops the old pod before starting the new one, so Grafana is down for a short time
+on each restart. A `ReadWriteOnce` volume can be mounted on one node only, so with the default
+rolling update a new pod on another node would wait forever. `type: Recreate` does the same on a
+new install, but Kubernetes refuses it on an existing one that Argo CD deploys with server-side
+apply. Turning storage on starts Grafana with a new database, so anything already set in the UI
+is lost this once.
 
 After the upgrade, check that the claim is `Bound` before you go on:
 
