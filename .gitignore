@@ -1,5 +1,7 @@
 # Helm dependencies (regenerated via helm dependency update)
 charts/
+# The audit Loki's chart is a copy kept here, with the charts inside it
+!chart/audit-loki-chart/**/charts/
 
 # OS
 .DS_Store
