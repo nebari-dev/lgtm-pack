@@ -67,10 +67,19 @@ To render without deploying:
 helm template lgtm-pack chart --set nebariapp.enabled=false | less
 ```
 
-To check both Mimir modes render:
+To check both Mimir modes render, and that the packaged chart renders the same as its folder:
 
 ```bash
 bash chart/tests/assert-rendering.sh
+bash chart/tests/assert-package.sh
+```
+
+The audit Loki's chart, `chart/audit-loki-chart`, is a copy of the shared Loki's with another
+name. After changing the `loki` version in `chart/Chart.yaml`, make the copy again:
+
+```bash
+bash scripts/update-audit-loki-chart.sh
+helm dependency update chart
 ```
 
 ## Verifying a change end to end
