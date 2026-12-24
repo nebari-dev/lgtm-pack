@@ -272,10 +272,11 @@ assert_render_fails "Kubernetes without native sidecars must be refused" \
 AUTH_ARGS=(--namespace default --set nebariapp.enabled=true --set nebariapp.hostname=grafana.example.test
   --set nebariapp.keycloakHostname=keycloak.example.test)
 # auth_objects <helm args...>: the ConfigMap Grafana reads and the NebariApp.
-# Without the chart's version, so that a release does not change the fixture.
+# Without the chart's version, so that a release does not change the fixture, and
+# without blank lines, of which Helm 3 and Helm 4 print different numbers.
 auth_objects() {
   helm template test "$CHART" "${AUTH_ARGS[@]}" "$@" \
-    --show-only templates/grafana-oauth-env.yaml --show-only templates/nebariapp.yaml | grep -v 'helm.sh/chart:'
+    --show-only templates/grafana-oauth-env.yaml --show-only templates/nebariapp.yaml | grep -v -e 'helm.sh/chart:' -e '^$'
 }
 # The fixture was rendered from main before allowedGroups existed.
 for empty in '[]' null; do
