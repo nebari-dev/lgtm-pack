@@ -33,6 +33,12 @@ nebariapp:
     groups:
       - admin
       - viewer
+    # Who may sign in to Grafana. Empty: everyone in the realm, as Viewer.
+    # Set: members of admin (as Admin) and of these groups (as Viewer), and
+    # Grafana refuses everyone else. Names of top-level groups, without a "/";
+    # missing ones are created. Restart Grafana after a change. See the Nebari
+    # integration page in docs/ for what this does not cover.
+    allowedGroups: []
     keycloakConfig:
       groups:
         - name: admin

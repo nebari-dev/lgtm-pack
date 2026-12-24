@@ -76,6 +76,64 @@ https://{{ .Values.nebariapp.keycloakHostname }}{{ .Values.nebariapp.keycloakBas
 {{- end }}
 
 {{/*
+Fails when nebariapp.auth.allowedGroups is malformed, or set where it would not
+hold. Renders nothing. An upgrade with --reuse-values may have no such key.
+*/}}
+{{- define "nebari-lgtm-pack.validate-allowed-groups" -}}
+{{- $groups := (.Values.nebariapp.auth | default dict).allowedGroups }}
+{{- if not (or (kindIs "invalid" $groups) (kindIs "slice" $groups)) }}
+{{- fail "nebariapp.auth.allowedGroups must be a list of Keycloak group names" }}
+{{- end }}
+{{- if $groups }}
+{{- range $groups }}
+{{- if not (kindIs "string" .) }}
+{{- fail (printf "nebariapp.auth.allowedGroups: %v is not a string" .) }}
+{{- end }}
+{{- /* Each name goes into a quoted JMESPath string, where ' and \ end or change it, and Grafana expands $. */}}
+{{- if or (eq . "") (ne . (trim .)) (regexMatch `['\\$/]` .) }}
+{{- fail (printf "nebariapp.auth.allowedGroups: %q is not the name of a top-level group. Give the name alone, without /, ', \\, $ or spaces around it" .) }}
+{{- end }}
+{{- end }}
+{{- if not (and .Values.nebariapp.enabled .Values.nebariapp.auth.enabled .Values.nebariapp.keycloakHostname) }}
+{{- fail "nebariapp.auth.allowedGroups needs nebariapp.enabled, nebariapp.auth.enabled and nebariapp.keycloakHostname: without them it restricts nobody. Set them, or empty allowedGroups" }}
+{{- end }}
+{{- $grafana := .Values.grafana }}
+{{- range $name := list "GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH" "GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT" "GF_AUTH_GENERIC_OAUTH_SKIP_ORG_ROLE_SYNC" "GF_AUTH_GENERIC_OAUTH_ORG_MAPPING" "GF_AUTH_ANONYMOUS_ENABLED" "GF_USERS_ALLOW_SIGN_UP" }}
+{{- range $key := list "env" "envValueFrom" "envRenderSecret" }}
+{{- if hasKey (index $grafana $key | default dict) $name }}
+{{- fail (printf "nebariapp.auth.allowedGroups is set, and grafana.%s can override it: remove %s" $key $name) }}
+{{- end }}
+{{- end }}
+{{- end }}
+{{- $ini := index $grafana "grafana.ini" | default dict }}
+{{- $oauth := index $ini "auth.generic_oauth" | default dict }}
+{{- if or $oauth.skip_org_role_sync $oauth.org_mapping (index $ini "auth.anonymous" | default dict).enabled (index $ini "users" | default dict).allow_sign_up }}
+{{- fail "nebariapp.auth.allowedGroups is set, and grafana.ini admits people outside those groups: remove skip_org_role_sync and org_mapping from auth.generic_oauth, enabled from auth.anonymous, and allow_sign_up from users" }}
+{{- end }}
+{{- $configMaps := list }}
+{{- range $grafana.envFromConfigMaps }}
+{{- $configMaps = append $configMaps .name }}
+{{- end }}
+{{- if not (has "grafana-oauth-config" $configMaps) }}
+{{- fail "nebariapp.auth.allowedGroups is set, so grafana.envFromConfigMaps must include grafana-oauth-config" }}
+{{- end }}
+{{- end }}
+{{- end }}
+
+{{/*
+Grafana's role for a user, as JMESPath over the groups claim: Admin for admin,
+Viewer for each allowed group, nothing for anyone else. The claim holds bare
+names or full paths, depending on the group mapper, so each is matched as both.
+*/}}
+{{- define "nebari-lgtm-pack.allowed-groups-role-path" -}}
+{{- $path := "(contains(groups[*], 'admin') || contains(groups[*], '/admin')) && 'Admin'" }}
+{{- range .Values.nebariapp.auth.allowedGroups | uniq }}
+{{- $path = printf "%s || (contains(groups[*], '%s') || contains(groups[*], '/%s')) && 'Viewer'" $path . . }}
+{{- end }}
+{{- $path }}
+{{- end }}
+
+{{/*
 Monolithic Mimir base configuration. mimir.extraConfig is deep-merged over
 this in templates/mimir/configmap.yaml. Filesystem storage is valid here
 because a single process owns the single /data volume — unlike distributed

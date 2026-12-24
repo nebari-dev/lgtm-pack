@@ -1,3 +1,4 @@
+{{- include "nebari-lgtm-pack.validate-allowed-groups" . }}
 {{- if .Values.nebariapp.enabled }}
 apiVersion: reconcilers.nebari.dev/v1
 kind: NebariApp
@@ -33,9 +34,9 @@ spec:
     groups:
       {{- toYaml . | nindent 6 }}
     {{- end }}
-    {{- if or .groups .keycloakConfig }}
+    {{- if or .groups .allowedGroups .keycloakConfig }}
     keycloakConfig:
-      {{- /* Build groups list: start with explicit keycloakConfig.groups, then add any from auth.groups not already defined */}}
+      {{- /* Build groups list: start with explicit keycloakConfig.groups, then add any from auth.groups and auth.allowedGroups not already defined */}}
       {{- $kcGroups := list }}
       {{- $definedNames := list }}
       {{- with .keycloakConfig }}
@@ -45,6 +46,12 @@ spec:
         {{- end }}
       {{- end }}
       {{- range .groups }}
+        {{- if not (has . $definedNames) }}
+          {{- $kcGroups = append $kcGroups (dict "name" .) }}
+        {{- end }}
+      {{- end }}
+      {{- $definedNames = concat $definedNames (.groups | default list) }}
+      {{- range .allowedGroups | default list | uniq }}
         {{- if not (has . $definedNames) }}
           {{- $kcGroups = append $kcGroups (dict "name" .) }}
         {{- end }}
@@ -60,7 +67,7 @@ spec:
           {{- $mappers = . }}
         {{- end }}
       {{- end }}
-      {{- if and .groups (not $mappers) }}
+      {{- if and (or .groups .allowedGroups) (not $mappers) }}
       protocolMappers:
         - name: group-membership
           protocolMapper: oidc-group-membership-mapper
