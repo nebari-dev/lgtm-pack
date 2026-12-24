@@ -1,3 +1,4 @@
+{{- include "nebari-lgtm-pack.validate-allowed-groups" . }}
 {{- if and .Values.nebariapp.enabled .Values.nebariapp.auth.enabled .Values.nebariapp.keycloakHostname }}
 apiVersion: v1
 kind: ConfigMap
@@ -17,6 +18,11 @@ data:
   GF_AUTH_GENERIC_OAUTH_AUTH_URL: "{{ include "nebari-lgtm-pack.keycloak-oidc-url" . }}/auth"
   GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "{{ include "nebari-lgtm-pack.keycloak-oidc-url" . }}/token"
   GF_AUTH_GENERIC_OAUTH_API_URL: "{{ include "nebari-lgtm-pack.keycloak-oidc-url" . }}/userinfo"
+  {{- if .Values.nebariapp.auth.allowedGroups }}
+  GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: {{ include "nebari-lgtm-pack.allowed-groups-role-path" . | quote }}
+  GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT: "true"
+  {{- else }}
   GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*], 'admin') && 'Admin' || 'Viewer'"
+  {{- end }}
   GF_AUTH_SIGNOUT_REDIRECT_URL: "{{ include "nebari-lgtm-pack.keycloak-oidc-url" . }}/logout?post_logout_redirect_uri=https%3A%2F%2F{{ .Values.nebariapp.hostname }}%2Flogin%2Fgeneric_oauth&client_id={{ .Release.Namespace }}-{{ include "nebari-lgtm-pack.fullname" . }}"
 {{- end }}

@@ -268,6 +268,82 @@ assert_render_fails "an empty grafana.admin.existingSecret must be refused" \
 assert_render_fails "Kubernetes without native sidecars must be refused" \
   'incompatible with Kubernetes' --kube-version 1.28.0
 
+# --- Who may sign in to Grafana (nebariapp.auth.allowedGroups, issue #41) ---
+AUTH_ARGS=(--namespace default --set nebariapp.enabled=true --set nebariapp.hostname=grafana.example.test
+  --set nebariapp.keycloakHostname=keycloak.example.test)
+# auth_objects <helm args...>: the ConfigMap Grafana reads and the NebariApp.
+# Without the chart's version, so that a release does not change the fixture, and
+# without blank lines, of which Helm 3 and Helm 4 print different numbers.
+auth_objects() {
+  helm template test "$CHART" "${AUTH_ARGS[@]}" "$@" \
+    --show-only templates/grafana-oauth-env.yaml --show-only templates/nebariapp.yaml | grep -v -e 'helm.sh/chart:' -e '^$'
+}
+# The fixture was rendered from main before allowedGroups existed.
+for empty in '[]' null; do
+  diff "$CHART/tests/nebari-auth-default.yaml" <(auth_objects --set-json "nebariapp.auth.allowedGroups=${empty}") >&2 \
+    || fail "with allowedGroups ${empty} the OAuth ConfigMap and the NebariApp must render as before it existed"
+done
+
+# viewer is in auth.groups and admin in keycloakConfig.groups; devs is listed twice.
+ALLOWED_OUT="$(auth_objects --set-json 'nebariapp.auth.allowedGroups=["devs","viewer","Data & ML","admin","devs"]')"
+oauth_env() { yq -N "select(.kind == \"ConfigMap\") | .data.GF_AUTH_GENERIC_OAUTH_$1" <<<"$ALLOWED_OUT"; }
+want="(contains(groups[*], 'admin') || contains(groups[*], '/admin')) && 'Admin'"
+for group in devs viewer 'Data & ML' admin; do
+  want+=" || (contains(groups[*], '${group}') || contains(groups[*], '/${group}')) && 'Viewer'"
+done
+[ "$(oauth_env ROLE_ATTRIBUTE_PATH)" = "$want" ] \
+  || fail "allowedGroups must give Viewer to each listed group in both forms and nothing to anyone else, got $(oauth_env ROLE_ATTRIBUTE_PATH)"
+[ "$(oauth_env ROLE_ATTRIBUTE_STRICT)" = "true" ] || fail "allowedGroups must turn on role_attribute_strict"
+[ "$(yq -o json -I0 'select(.kind == "NebariApp") | .spec.auth.keycloakConfig.groups' <<<"$ALLOWED_OUT")" \
+  = '[{"members":["admin"],"name":"admin"},{"name":"viewer"},{"name":"devs"},{"name":"Data & ML"}]' ] \
+  || fail "the NebariApp must list each allowed group once, new ones with no members, got $(yq -o json -I0 'select(.kind == "NebariApp") | .spec.auth.keycloakConfig.groups' <<<"$ALLOWED_OUT")"
+# Without the mapper the token has no groups, and nobody could sign in.
+[ "$(auth_objects --set-json 'nebariapp.auth.allowedGroups=["devs"]' --set-json 'nebariapp.auth.groups=[]' --set-json 'nebariapp.auth.keycloakConfig=null' \
+  | yq -o json -I0 'select(.kind == "NebariApp") | .spec.auth.keycloakConfig' | jq -c '[.groups, .protocolMappers[].name]')" = '[[{"name":"devs"}],"group-membership"]' ] \
+  || fail "allowedGroups alone must create its groups and the group mapper"
+[ "$(auth_objects --set-json 'nebariapp.auth.allowedGroups=["devs"]' --set-json 'nebariapp.auth.keycloakConfig.protocolMappers=[{"name":"mine"}]' \
+  | yq -o json -I0 'select(.kind == "NebariApp") | .spec.auth.keycloakConfig.protocolMappers')" = '[{"name":"mine"}]' ] \
+  || fail "allowedGroups must keep the protocol mappers the values set"
+
+# A name that could change the expression, or never match a group, is refused.
+for bad in "it's" 'a\\b' '${HOME}' '/devs' 'parent/child' '' ' devs' 'devs ' ; do
+  assert_render_fails "allowedGroups must refuse the name [${bad}]" 'allowedGroups: .* is not the name of a top-level group' \
+    "${AUTH_ARGS[@]}" --set-json "nebariapp.auth.allowedGroups=[\"ok\",\"${bad}\"]"
+done
+for bad in 5 true null '["devs"]' '{"name":"devs"}'; do
+  assert_render_fails "allowedGroups must refuse the entry ${bad}" 'allowedGroups: .* is not a string' \
+    "${AUTH_ARGS[@]}" --set-json "nebariapp.auth.allowedGroups=[${bad}]"
+done
+for bad in '"devs"' '""' false 5 '{"devs":true}'; do
+  assert_render_fails "allowedGroups must refuse ${bad}" 'allowedGroups must be a list' \
+    "${AUTH_ARGS[@]}" --set-json "nebariapp.auth.allowedGroups=${bad}"
+done
+
+# The restriction must not be silently absent.
+ALLOW=("${AUTH_ARGS[@]}" --set-json 'nebariapp.auth.allowedGroups=["devs"]')
+for off in nebariapp.enabled=false nebariapp.auth.enabled=false nebariapp.keycloakHostname=; do
+  assert_render_fails "allowedGroups with ${off} must be refused" 'allowedGroups needs nebariapp.enabled' "${ALLOW[@]}" --set "$off"
+done
+for name in GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT \
+  GF_AUTH_GENERIC_OAUTH_SKIP_ORG_ROLE_SYNC GF_AUTH_GENERIC_OAUTH_ORG_MAPPING GF_AUTH_ANONYMOUS_ENABLED \
+  GF_USERS_ALLOW_SIGN_UP; do
+  for from in "env.${name}=x" "envValueFrom.${name}.secretKeyRef.name=x" "envRenderSecret.${name}=x"; do
+    assert_render_fails "allowedGroups with grafana.${from%%=*} must be refused" "remove ${name}" "${ALLOW[@]}" --set "grafana.${from}"
+  done
+done
+for ini in auth\\.generic_oauth.skip_org_role_sync=true 'auth\.generic_oauth.org_mapping=*:1:Viewer' auth\\.anonymous.enabled=true \
+  users.allow_sign_up=true; do
+  assert_render_fails "allowedGroups with grafana.ini ${ini} must be refused" 'admits people outside' "${ALLOW[@]}" --set "grafana.grafana\\.ini.${ini}"
+done
+# Set to nothing, it still replaces the ConfigMap's value, and Grafana falls back to false.
+assert_render_fails "allowedGroups with an empty strict mode in grafana.env must be refused" 'remove GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT' \
+  "${ALLOW[@]}" --set-string grafana.env.GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_STRICT=
+assert_render_fails "allowedGroups without the pack's ConfigMap in grafana.envFromConfigMaps must be refused" \
+  'envFromConfigMaps must include grafana-oauth-config' "${ALLOW[@]}" --set-json 'grafana.envFromConfigMaps=[{"name":"mine"}]'
+# With allowedGroups empty, all of these still render.
+auth_objects --set grafana.env.GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH=x --set 'grafana.grafana\.ini.auth\.anonymous.enabled=true' >/dev/null \
+  || fail "without allowedGroups the chart must not refuse Grafana's sign-in settings"
+
 # --- No component can read Secrets through RBAC ---
 # A pod that can list Secrets hands every credential in reach to whoever takes
 # it over, and Grafana is on a public hostname.

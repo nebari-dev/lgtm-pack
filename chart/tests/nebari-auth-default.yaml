@@ -1,0 +1,86 @@
+---
+# Source: nebari-lgtm-pack/templates/grafana-oauth-env.yaml
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-oauth-config
+  namespace: default
+  labels:
+    app.kubernetes.io/name: nebari-lgtm-pack
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "1.0.0"
+    app.kubernetes.io/managed-by: Helm
+data:
+  GF_SERVER_ROOT_URL: "https://grafana.example.test/"
+  GF_AUTH_GENERIC_OAUTH_ENABLED: "true"
+  GF_AUTH_GENERIC_OAUTH_NAME: "Keycloak"
+  GF_AUTH_GENERIC_OAUTH_ALLOW_SIGN_UP: "true"
+  GF_AUTH_GENERIC_OAUTH_AUTO_LOGIN: "true"
+  GF_AUTH_GENERIC_OAUTH_CLIENT_ID: "default-test-nebari-lgtm-pack"
+  GF_AUTH_GENERIC_OAUTH_SCOPES: "openid profile email groups"
+  GF_AUTH_GENERIC_OAUTH_AUTH_URL: "https://keycloak.example.test/realms/nebari/protocol/openid-connect/auth"
+  GF_AUTH_GENERIC_OAUTH_TOKEN_URL: "https://keycloak.example.test/realms/nebari/protocol/openid-connect/token"
+  GF_AUTH_GENERIC_OAUTH_API_URL: "https://keycloak.example.test/realms/nebari/protocol/openid-connect/userinfo"
+  GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH: "contains(groups[*], 'admin') && 'Admin' || 'Viewer'"
+  GF_AUTH_SIGNOUT_REDIRECT_URL: "https://keycloak.example.test/realms/nebari/protocol/openid-connect/logout?post_logout_redirect_uri=https%3A%2F%2Fgrafana.example.test%2Flogin%2Fgeneric_oauth&client_id=default-test-nebari-lgtm-pack"
+---
+# Source: nebari-lgtm-pack/templates/nebariapp.yaml
+apiVersion: reconcilers.nebari.dev/v1
+kind: NebariApp
+metadata:
+  name: test-nebari-lgtm-pack
+  namespace: default
+  labels:
+    app.kubernetes.io/name: nebari-lgtm-pack
+    app.kubernetes.io/instance: test
+    app.kubernetes.io/version: "1.0.0"
+    app.kubernetes.io/managed-by: Helm
+spec:
+  hostname: grafana.example.test
+  service:
+    name: test-grafana
+    port: 80
+  routing:
+    routes:
+    - pathPrefix: /
+  auth:
+    enabled: true
+    provider: keycloak
+    provisionClient: true
+    enforceAtGateway: false
+    redirectURI: /login/generic_oauth
+    scopes:
+      - openid
+      - profile
+      - email
+      - groups
+    groups:
+      - admin
+      - viewer
+    keycloakConfig:
+      groups:
+        - members:
+          - admin
+          name: admin
+        - name: viewer
+      protocolMappers:
+        - name: group-membership
+          protocolMapper: oidc-group-membership-mapper
+          config:
+            claim.name: groups
+            full.path: "false"
+            id.token.claim: "true"
+            access.token.claim: "true"
+            userinfo.token.claim: "true"
+  landingPage:
+    enabled: false
+    displayName: "Grafana"
+    description: "Metrics, logs, and traces observability platform"
+    icon: "https://grafana.com/static/img/menu/grafana2.svg"
+    category: "Observability"
+    priority: 10
+    healthCheck:
+      enabled: true
+      path: "/api/health"
+      intervalSeconds: 30
+      timeoutSeconds: 5

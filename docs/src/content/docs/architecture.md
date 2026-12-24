@@ -149,6 +149,10 @@ Role mapping is a single JMESPath expression over the `groups` claim:
 contains(groups[*], 'admin') && 'Admin' || 'Viewer'
 ```
 
+With `nebariapp.auth.allowedGroups` set, it gives Viewer only to the listed groups, and
+Grafana refuses anyone without a role. See
+[Restricting who can sign in](/nebari-integration/#restricting-who-can-sign-in).
+
 Gateway enforcement is deliberately **off** (`auth.enforceAtGateway: false`): Grafana runs
 its own OIDC flow, so an Envoy `SecurityPolicy` in front of it would double-authenticate
 and break the callback. See [Nebari integration](/nebari-integration/).

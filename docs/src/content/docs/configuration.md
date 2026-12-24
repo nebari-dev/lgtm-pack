@@ -569,13 +569,14 @@ Secrets. `grafana.rbac.useExistingRole` and `useExistingClusterRole` need
 | `nebariapp.service.name` | `<release>-grafana` | Backend service. |
 | `nebariapp.service.port` | `80` | Backend port. |
 | `nebariapp.routing.routes` | `[{pathPrefix: /}]` | Route table. |
+| `nebariapp.auth.allowedGroups` | `[]` | Keycloak groups that may sign in to Grafana, as Viewer; `admin` always may, and everyone else is refused. Empty lets every realm user in. Existing sessions survive, `viewer` must be listed to be allowed, and a `grafana.env` override of `GF_AUTH_GENERIC_OAUTH_ROLE_ATTRIBUTE_PATH` must be removed: read [Restricting who can sign in](/nebari-integration/#restricting-who-can-sign-in) first. |
 | `nebariapp.auth.*` | see below | Keycloak client and Grafana OAuth. |
 | `nebariapp.landingPage.*` | disabled | Nebari landing-page tile. |
 | `nebariapp.additionalServices` | unset | Expose Loki/Tempo/Mimir push endpoints through the same host. |
 
 Auth defaults: `enabled: true`, `provider: keycloak`, `provisionClient: true`,
 `enforceAtGateway: false`, `redirectURI: /login/generic_oauth`, scopes
-`openid profile email groups`, groups `admin` and `viewer`.
+`openid profile email groups`, groups `admin` and `viewer`, `allowedGroups: []`.
 
 Full detail, including why gateway enforcement is off and how group membership maps to
 Grafana roles, is in [Nebari integration](/nebari-integration/).
